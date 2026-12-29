@@ -58,6 +58,10 @@
       margin-left: 12px;
     }
 
+    .ghprcount-stack-badge {
+      white-space: nowrap;
+    }
+
     .ghprcount-row-metadata {
       display: flex;
       align-items: center;
@@ -286,6 +290,231 @@
     } catch (err) {
       CACHE.delete(pr.key);
       throw err;
+    }
+  }
+
+  function extractCommitShas(html) {
+    // Commit SHAs appear in a PR's commits-page HTML in two places, both in
+    // oldest-first document order (verified against the REST API on a live
+    // public PR): "oid" fields in the embedded JSON payload, and
+    // /pull/<n>/commits/<sha> links. Merge both streams by position and
+    // de-duplicate, preserving order.
+    const found = [];
+    const patterns = [
+      /\/pull\/\d+\/commits\/([0-9a-f]{40})/g,
+      /oid\\?"\s*:\s*\\?"([0-9a-f]{40})/g
+    ];
+
+    for (const pattern of patterns) {
+      let m;
+      while ((m = pattern.exec(html)) !== null) {
+        found.push({ index: m.index, sha: m[1] });
+      }
+    }
+
+    found.sort((a, b) => a.index - b.index);
+
+    const seen = new Set();
+    const shas = [];
+    for (const entry of found) {
+      if (seen.has(entry.sha)) continue;
+      seen.add(entry.sha);
+      shas.push(entry.sha);
+    }
+
+    return shas;
+  }
+
+  function extractHeadSha(html, commitShas) {
+    // The commits page payload carries an explicit headSha; fall back to the
+    // last commit in document order (the list is oldest-first).
+    const m = html.match(/\\?"headSha\\?"\s*:\s*\\?"([0-9a-f]{40})/);
+    if (m) return m[1];
+
+    return commitShas.length ? commitShas[commitShas.length - 1] : null;
+  }
+
+  function truncateAtHead(commitShas, headSha) {
+    // Anything extracted past the head commit is not part of this PR's
+    // history (the list is oldest-first): stray SHA references elsewhere on
+    // the page must not invent stack relationships.
+    if (!headSha) return commitShas;
+    const headIdx = commitShas.indexOf(headSha);
+    return headIdx >= 0 ? commitShas.slice(0, headIdx + 1) : commitShas;
+  }
+
+  async function getPrCommitInfo(pr) {
+    const cacheKey = `${pr.key}#commits`;
+
+    if (CACHE.has(cacheKey)) {
+      log('getPrCommitInfo cache hit', cacheKey);
+      return CACHE.get(cacheKey);
+    }
+
+    const promise = (async () => {
+      const html = await sessionFetchText(`${pr.basePath}/commits`);
+      const extracted = extractCommitShas(html);
+      const headSha = extractHeadSha(html, extracted);
+      const commitShas = truncateAtHead(extracted, headSha);
+
+      return { commitShas, headSha };
+    })();
+
+    CACHE.set(cacheKey, promise);
+
+    try {
+      const result = await promise;
+      log('getPrCommitInfo resolved', cacheKey, result);
+      return result;
+    } catch (err) {
+      CACHE.delete(cacheKey);
+      throw err;
+    }
+  }
+
+  function buildStacks(entries) {
+    // entries: [{ key, number, headSha, commitShas }]
+    //
+    // PR B is stacked on PR A when A's head SHA appears in B's commit list.
+    // When several listed PRs qualify, B's parent is the one whose head
+    // appears latest in B's list: the closest ancestor that is itself a
+    // listed PR. Returns a Map of key -> { parentKey, parentNumber,
+    // position, length } for every PR in a chain of length >= 2, where
+    // position/length describe the longest chain passing through that PR
+    // (so two PRs branching off one parent each get their own chain).
+    const byHead = new Map();
+    for (const e of entries) {
+      if (e.headSha && !byHead.has(e.headSha)) byHead.set(e.headSha, e);
+    }
+
+    const byKey = new Map(entries.map((e) => [e.key, e]));
+
+    const parentOf = new Map();
+    for (const e of entries) {
+      if (!e.headSha || !Array.isArray(e.commitShas)) continue;
+
+      let parent = null;
+      let parentIdx = -1;
+
+      e.commitShas.forEach((sha, idx) => {
+        if (sha === e.headSha) return;
+        const candidate = byHead.get(sha);
+        if (candidate && candidate.key !== e.key && idx > parentIdx) {
+          parent = candidate;
+          parentIdx = idx;
+        }
+      });
+
+      if (parent) parentOf.set(e.key, parent.key);
+    }
+
+    const childrenOf = new Map();
+    for (const [child, parent] of parentOf) {
+      if (!childrenOf.has(parent)) childrenOf.set(parent, []);
+      childrenOf.get(parent).push(child);
+    }
+
+    function depthOf(key) {
+      // 1-based position from the chain root; null when a cycle is detected.
+      const seen = new Set();
+      let depth = 1;
+      let cur = key;
+
+      while (parentOf.has(cur)) {
+        if (seen.has(cur)) return null;
+        seen.add(cur);
+        cur = parentOf.get(cur);
+        depth += 1;
+      }
+
+      return depth;
+    }
+
+    function heightOf(key, seen) {
+      // Longest downward path starting at key (1 = no children).
+      if (seen.has(key)) return 0;
+      const next = new Set(seen);
+      next.add(key);
+
+      const kids = childrenOf.get(key) || [];
+      if (!kids.length) return 1;
+
+      return 1 + Math.max(...kids.map((k) => heightOf(k, next)));
+    }
+
+    const result = new Map();
+
+    for (const e of entries) {
+      const depth = depthOf(e.key);
+      if (depth === null) continue;
+
+      const length = depth + heightOf(e.key, new Set()) - 1;
+      if (length < 2) continue;
+
+      const parentKey = parentOf.get(e.key) || null;
+
+      result.set(e.key, {
+        parentKey,
+        parentNumber: parentKey ? byKey.get(parentKey).number : null,
+        position: depth,
+        length
+      });
+    }
+
+    return result;
+  }
+
+  async function renderStackInfo(items) {
+    // Second pass over the list rows: fetch each PR's commit list (one
+    // extra cached fetch per PR), derive stacks from commit ancestry, and
+    // re-render the rows that turn out to be stacked. Fork-based stacks
+    // keep base=main, so GitHub's UI shows no stack structure; ancestry is
+    // the only place the relationship exists.
+    try {
+      const infos = new Map();
+
+      await runWithConcurrency(
+        items,
+        async (item) => {
+          try {
+            infos.set(item.pr.key, await getPrCommitInfo(item.pr));
+          } catch (err) {
+            log('renderStackInfo: commit fetch failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
+
+      // Stacks only make sense within a single repository.
+      const groups = new Map();
+      for (const item of items) {
+        const repoKey = `${item.pr.owner}/${item.pr.repo}`;
+        if (!groups.has(repoKey)) groups.set(repoKey, []);
+
+        const info = infos.get(item.pr.key);
+        groups.get(repoKey).push({
+          key: item.pr.key,
+          number: item.pr.number,
+          headSha: info ? info.headSha : null,
+          commitShas: info ? info.commitShas : []
+        });
+      }
+
+      const stacks = new Map();
+      for (const group of groups.values()) {
+        for (const [key, stackInfo] of buildStacks(group)) {
+          stacks.set(key, stackInfo);
+        }
+      }
+
+      for (const item of items) {
+        const stackInfo = stacks.get(item.pr.key);
+        if (stackInfo && item.counts) {
+          renderStatsIntoRow(item, item.counts, stackInfo);
+        }
+      }
+    } catch (err) {
+      log('renderStackInfo failed', err);
     }
   }
 
@@ -529,14 +758,30 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts) {
+  function renderStatsIntoRow(item, counts, stackInfo) {
     const stats = ensureRowStatsContainer(item);
 
-    stats.innerHTML = `
+    let html = `
       <span><strong>${formatNumber(counts.changedFiles)}</strong> files</span>
       <span>•</span>
       <span><strong>${formatNumber(counts.changedLines)}</strong> lines</span>
     `;
+
+    if (stackInfo) {
+      const badge = stackInfo.parentNumber
+        ? `⛓ ${stackInfo.position}/${stackInfo.length} · after #${stackInfo.parentNumber}`
+        : `⛓ ${stackInfo.position}/${stackInfo.length}`;
+      const title = stackInfo.parentNumber
+        ? `Stacked pull request: position ${stackInfo.position} of ${stackInfo.length} in its stack; lands after #${stackInfo.parentNumber}`
+        : `Bottom of a ${stackInfo.length}-pull-request stack`;
+
+      html += `
+      <span>•</span>
+      <span class="ghprcount-stack-badge" title="${title}">${badge}</span>
+      `;
+    }
+
+    stats.innerHTML = html;
 
     item.row.setAttribute('data-ghprcount-row', 'true');
   }
@@ -572,6 +817,7 @@
       async (item) => {
         try {
           const counts = await getPrCounts(item.pr);
+          item.counts = counts;
           renderStatsIntoRow(item, counts);
           ok += 1;
           setBadge(`processed ${ok}/${items.length}, failed ${failed}`);
@@ -583,6 +829,8 @@
       },
       MAX_CONCURRENT
     );
+
+    await renderStackInfo(items);
 
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }
