@@ -85,6 +85,12 @@
       font-weight: 600;
     }
 
+    .ghprcount-conflict-badge {
+      color: var(--fgColor-danger, #cf222e);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
     #ghprcount-rush-toggle {
       position: fixed;
       left: 12px;
@@ -674,7 +680,59 @@
     return { state, current, perReviewer };
   }
 
+  function extractMergeState(html) {
+    // GitHub's merge box states mergeability in two long-standing
+    // phrases; anything else (including no phrase at all) is unknown
+    // and returns null, so the failure direction is a missing badge,
+    // never an invented state. Only whitespace is normalized first,
+    // because the rendered phrase can be split across lines or extra
+    // spaces; a phrase split by markup is not handled. When BOTH
+    // phrases occur, the one whose LAST occurrence is later in the
+    // document wins: the merge box renders last on the page, so its
+    // phrase wins over any earlier quote of the other phrase.
+    if (!html) return null;
+    const normalized = html.replace(/\s+/g, ' ').toLowerCase();
+    const conflictIdx = normalized.lastIndexOf('this branch has conflicts that must be resolved');
+    const cleanIdx = normalized.lastIndexOf('this branch has no conflicts with the base branch');
+    if (conflictIdx === -1 && cleanIdx === -1) return null;
+    return conflictIdx > cleanIdx ? 'conflict' : 'clean';
+  }
+
+  function mergeStateFromConversation(html) {
+    // The merge box renders after the timeline, so the phrase search
+    // is bounded to the raw HTML after the last review/comment anchor:
+    // a comment quoting the merge-box phrase must not invent a
+    // conflict. With no anchor at all, the whole document is the tail.
+    if (!html) return null;
+    const lastReview = html.lastIndexOf('pullrequestreview-');
+    const lastComment = html.lastIndexOf('issuecomment-');
+    const cut = Math.max(lastReview, lastComment);
+    const tail = cut >= 0 ? html.slice(cut) : html;
+    return extractMergeState(tail);
+  }
+
+  function resolveFragmentMergeState(html) {
+    // Decide what a /merge response may assert. A true merge-box
+    // fragment contains no timeline anchors, and its bounded result
+    // is final. A response WITH anchors is not a fragment at all —
+    // the endpoint redirected to the full conversation page — so it
+    // is held to the conversation page's rule: only 'clean' is
+    // accepted from it. A 'conflict' read from an anchored page is
+    // discarded (null), because the tail bound starts AT the last
+    // anchor, so a phrase quoted inside that last block is in the
+    // tail and, with no genuine merge-box phrase after it, would be
+    // the tail's last occurrence and invent a conflict. Discarding
+    // costs a badge when a redirected page's genuine merge box does
+    // say conflicts — the safe direction.
+    if (!html) return null;
+    const state = mergeStateFromConversation(html);
+    const anchored = html.includes('pullrequestreview-') || html.includes('issuecomment-');
+    if (anchored) return state === 'clean' ? 'clean' : null;
+    return state;
+  }
+
   const VERDICT_FETCHED_AT = new Map();
+  const CONVO_HTML = new Map();
   const VERDICT_IN_FLIGHT = new Set();
 
   async function getPrVerdict(pr, headSha) {
@@ -698,6 +756,10 @@
 
     const promise = (async () => {
       const html = await sessionFetchText(`${pr.basePath}`);
+      // Stash keyed by (PR, head): a stash from a different head is
+      // simply absent for getPrMergeState, which looks the stash up
+      // with its own headSha argument.
+      CONVO_HTML.set(`${pr.key}#${headSha || 'nohead'}`, html);
       return summarizeVerdicts(extractReviews(html), headSha);
     })();
 
@@ -714,6 +776,71 @@
       throw err;
     } finally {
       VERDICT_IN_FLIGHT.delete(cacheKey);
+    }
+  }
+
+  const MERGE_FETCHED_AT = new Map();
+  const MERGE_IN_FLIGHT = new Set();
+
+  async function getPrMergeState(pr, headSha) {
+    // Mirrors getPrVerdict's caching pattern: one fetch per (PR, head),
+    // shared while in flight, trusted only for MIN_RUN_INTERVAL_MS
+    // (merge state can change without a push to this branch, e.g. when
+    // the base branch moves), re-fetched under a new key on a push.
+    // Authority split: (a) the conversation HTML the verdict pass
+    // already fetched and stashed in CONVO_HTML (keyed by PR and head,
+    // so a stash from a different head is simply absent), read through
+    // the tail-bounded mergeStateFromConversation — but the
+    // conversation page alone can NEVER produce the badge: only a
+    // 'clean' result is accepted from it (a wrong clean only ever
+    // costs a badge, the safe direction), while a conversation-derived
+    // 'conflict' is only a hint, because a comment quoting the phrase
+    // must not invent a conflict; (b) on 'conflict' or null from the
+    // conversation, the /merge response decides, read through
+    // resolveFragmentMergeState — a true fragment (no timeline
+    // anchors) is final, while a redirected full page (anchors
+    // present) is held to the same clean-only rule as the
+    // conversation page, since the tail bound cannot exclude a quote
+    // inside the last anchored block. The /merge
+    // fragment is auth-gated (unauthenticated it 302-redirects to the
+    // PR page), so its content is unverifiable from this environment;
+    // it is read with the same session fetch as every other surface.
+    // A null result means unknown -> no badge.
+    const cacheKey = `${pr.key}#merge#${headSha || 'nohead'}`;
+    const fetchedAt = MERGE_FETCHED_AT.get(cacheKey) || 0;
+    const fresh = Date.now() - fetchedAt < MIN_RUN_INTERVAL_MS;
+
+    if (CACHE.has(cacheKey) && (MERGE_IN_FLIGHT.has(cacheKey) || fresh)) {
+      log('getPrMergeState cache hit', cacheKey);
+      return CACHE.get(cacheKey);
+    }
+    CACHE.delete(cacheKey);
+    MERGE_IN_FLIGHT.add(cacheKey);
+
+    const promise = (async () => {
+      const stashKey = `${pr.key}#${headSha || 'nohead'}`;
+      if (CONVO_HTML.has(stashKey)) {
+        const fromConvo = mergeStateFromConversation(CONVO_HTML.get(stashKey));
+        if (fromConvo === 'clean') return 'clean';
+      }
+
+      const html = await sessionFetchText(`${pr.basePath}/merge`);
+      return resolveFragmentMergeState(html);
+    })();
+
+    CACHE.set(cacheKey, promise);
+
+    try {
+      const result = await promise;
+      MERGE_FETCHED_AT.set(cacheKey, Date.now());
+      log('getPrMergeState resolved', cacheKey, result);
+      return result;
+    } catch (err) {
+      CACHE.delete(cacheKey);
+      MERGE_FETCHED_AT.delete(cacheKey);
+      throw err;
+    } finally {
+      MERGE_IN_FLIGHT.delete(cacheKey);
     }
   }
 
@@ -1210,6 +1337,43 @@
     }
   }
 
+  async function renderConflictInfo(items) {
+    // Fourth pass over the list rows: resolve each PR's merge state
+    // and badge the rows whose branch conflicts with its base. Runs
+    // after the verdict pass so it reuses the conversation HTML that
+    // pass stashed in CONVO_HTML, and re-renders from the stored
+    // stack, own-count, chain-role, and verdict data instead of
+    // dropping those decorations. A 'clean' state is stored but needs
+    // no re-render (it renders nothing); an unknown (null) state
+    // leaves the row untouched.
+    try {
+      await runWithConcurrency(
+        items,
+        async (item) => {
+          if (!item.counts) return;
+
+          try {
+            const info = await getPrCommitInfo(item.pr);
+            if (!info || !info.headSha) return;
+
+            const mergeState = await getPrMergeState(item.pr, info.headSha);
+            if (!mergeState) return;
+
+            item.mergeState = mergeState;
+            if (mergeState !== 'conflict') return;
+
+            renderStatsIntoRow(item, item.counts, item.stackInfo, item.ownCounts, item.chainRole, item.verdict);
+          } catch (err) {
+            log('renderConflictInfo: merge state fetch failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
+    } catch (err) {
+      log('renderConflictInfo failed', err);
+    }
+  }
+
   function findFilesTab() {
     const selectors = [
       '#prs-files-anchor-tab',
@@ -1450,7 +1614,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, chainRole = item.chainRole, verdictInfo = item.verdict) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, chainRole = item.chainRole, verdictInfo = item.verdict, mergeState = item.mergeState) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -1502,6 +1666,13 @@
       html += `
       <span>•</span>
       <span class="ghprcount-verdict-badge ${cls}" title="Standing review verdict — ${detail}">${label}</span>
+      `;
+    }
+
+    if (mergeState === 'conflict') {
+      html += `
+      <span>•</span>
+      <span class="ghprcount-conflict-badge" title="This branch has conflicts with its base branch that must be resolved before merging">⚠ conflicts</span>
       `;
     }
 
@@ -1560,6 +1731,13 @@
     await renderStackInfo(items);
 
     await renderVerdictInfo(items);
+
+    // The conflicts pass runs after the verdict pass: it reuses the
+    // conversation HTML the verdict pass stashed in CONVO_HTML, keyed
+    // by head. A conversation-derived 'clean' needs no extra fetch;
+    // a conversation-derived 'conflict' or an inconclusive tail is
+    // decided by the /merge fragment (see getPrMergeState).
+    await renderConflictInfo(items);
 
     // The rush toggle comes last: it reorders rows, so it is offered
     // only once every decoration pass has finished. An active sort is

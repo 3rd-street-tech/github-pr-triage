@@ -24,6 +24,12 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   submitted on a commit that is no longer the PR's head — the verdict
   commit is read from the review's "View reviewed changes" link on the
   conversation page
+- Flags pull requests whose branch conflicts with its base branch
+  with a `⚠ conflicts` badge on list rows — the merge state is read
+  from GitHub's merge-box phrases: the conversation page (stashed by
+  the verdict pass) can settle a clean state, but a conflict is only
+  ever decided by the session-fetched merge fragment, and a pull
+  request whose merge state cannot be determined gets no badge
 - Adds a **Rush sort** toggle on list pages: reorders rows by own
   lines ascending (cumulative lines when no own count is known, rows
   whose counts failed last) so the smallest PRs float to the top;
