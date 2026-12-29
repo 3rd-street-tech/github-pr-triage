@@ -464,6 +464,107 @@
     return result;
   }
 
+  function extractLineSummariesFromHtml(html) {
+    // Diff summaries in GitHub's HTML come in two phrasings:
+    //   "Lines changed: A additions & D deletions" — the phrasing the
+    //     files-changed extractor above is built on
+    //   "N changes: A additions & D deletion" — per-file screen-reader text,
+    //     found in the compare view's file-list fragment; its per-file
+    //     entries were verified to sum exactly to the compare .diff totals
+    //     on a live public comparison
+    // Returns summed counts in the same shape as getPrCounts, or null when
+    // no summary is present. Files with no line changes (binary, mode-only,
+    // pure renames) carry no summary and are not counted, and a comparison
+    // large enough for GitHub to paginate the fragment would be summed
+    // from the files present — the same class of limitation as the
+    // files-changed counts above.
+    let entries = [
+      ...html.matchAll(/Lines changed:\s*([\d,]+)\s+additions?\s*(?:&|&amp;)\s*([\d,]+)\s+deletions?/gi)
+    ].map((m) => ({ additions: m[1], deletions: m[2] }));
+
+    if (!entries.length) {
+      entries = [
+        ...html.matchAll(/[\d,]+\s+changes?:\s*([\d,]+)\s+additions?\s*(?:&|&amp;)\s*([\d,]+)\s+deletions?/gi)
+      ].map((m) => ({ additions: m[1], deletions: m[2] }));
+    }
+
+    if (!entries.length) return null;
+
+    let additions = 0;
+    let deletions = 0;
+    for (const entry of entries) {
+      additions += Number(entry.additions.replace(/,/g, ''));
+      deletions += Number(entry.deletions.replace(/,/g, ''));
+    }
+
+    return {
+      changedFiles: entries.length,
+      additions,
+      deletions,
+      changedLines: additions + deletions
+    };
+  }
+
+  function findCompareFileListUrl(html, pr, range) {
+    // The compare page defers its diff to a file-list fragment. Use the URL
+    // GitHub wires into the page when present; fall back to the fragment
+    // path directly (verified live) when it is not.
+    const m = html.match(/src="([^"]*\/compare\/file-list\?[^"]*)"/);
+    if (m) return m[1].replace(/&amp;/g, '&');
+
+    return `/${pr.owner}/${pr.repo}/compare/file-list?range=${range}`;
+  }
+
+  async function getOwnCounts(pr, parentHeadSha, headSha) {
+    // A stacked PR's own counts: the diff between its stack parent's head
+    // and its own head, read from the compare view. The three-dot range is
+    // exact here, not approximate: stack detection only fires when the
+    // parent's head is an ancestor of this head, so the merge base of the
+    // two is the parent head itself. (When a parent is rebased away, its
+    // new head no longer appears in this PR's commits, no stack is
+    // detected, and no own count is shown.) The cache key carries both
+    // heads, so a push to either branch re-fetches under a new key.
+    const cacheKey = `${pr.key}#own#${parentHeadSha}...${headSha}`;
+
+    if (CACHE.has(cacheKey)) {
+      log('getOwnCounts cache hit', cacheKey);
+      return CACHE.get(cacheKey);
+    }
+
+    const promise = (async () => {
+      const range = `${parentHeadSha}...${headSha}`;
+      const comparePath = `/${pr.owner}/${pr.repo}/compare/${range}`;
+
+      // The file-list fragment is the verified surface for the diff, so it
+      // is tried first; the compare page itself is the fallback for UI
+      // variants that render the diff inline.
+      const pageHtml = await sessionFetchText(comparePath);
+      const fragmentUrl = findCompareFileListUrl(pageHtml, pr, range);
+      let own = extractLineSummariesFromHtml(await sessionFetchText(fragmentUrl));
+
+      if (!own) {
+        own = extractLineSummariesFromHtml(pageHtml);
+      }
+
+      if (!own) {
+        throw new Error(`Could not extract own counts from ${comparePath}`);
+      }
+
+      return own;
+    })();
+
+    CACHE.set(cacheKey, promise);
+
+    try {
+      const result = await promise;
+      log('getOwnCounts resolved', cacheKey, result);
+      return result;
+    } catch (err) {
+      CACHE.delete(cacheKey);
+      throw err;
+    }
+  }
+
   async function renderStackInfo(items) {
     // Second pass over the list rows: fetch each PR's commit list (one
     // extra cached fetch per PR), derive stacks from commit ancestry, and
@@ -501,18 +602,47 @@
       }
 
       const stacks = new Map();
+      const entryByKey = new Map();
       for (const group of groups.values()) {
+        for (const entry of group) entryByKey.set(entry.key, entry);
         for (const [key, stackInfo] of buildStacks(group)) {
           stacks.set(key, stackInfo);
         }
       }
 
+      // Render the stack badges first; own counts then fill in per row as
+      // each compare fetch resolves, so one slow compare cannot hold up
+      // the rest of the stack decoration.
       for (const item of items) {
         const stackInfo = stacks.get(item.pr.key);
         if (stackInfo && item.counts) {
-          renderStatsIntoRow(item, item.counts, stackInfo);
+          renderStatsIntoRow(item, item.counts, stackInfo, null);
         }
       }
+
+      const stackedItems = items.filter((item) => {
+        const stackInfo = stacks.get(item.pr.key);
+        return stackInfo && stackInfo.parentKey && item.counts;
+      });
+
+      await runWithConcurrency(
+        stackedItems,
+        async (item) => {
+          const stackInfo = stacks.get(item.pr.key);
+          const parentEntry = entryByKey.get(stackInfo.parentKey);
+          const info = infos.get(item.pr.key);
+
+          if (!parentEntry || !parentEntry.headSha || !info || !info.headSha) return;
+
+          try {
+            const own = await getOwnCounts(item.pr, parentEntry.headSha, info.headSha);
+            renderStatsIntoRow(item, item.counts, stackInfo, own);
+          } catch (err) {
+            log('renderStackInfo: own counts failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
     } catch (err) {
       log('renderStackInfo failed', err);
     }
@@ -758,14 +888,23 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
       <span><strong>${formatNumber(counts.changedFiles)}</strong> files</span>
       <span>•</span>
-      <span><strong>${formatNumber(counts.changedLines)}</strong> lines</span>
+      <span><strong>${formatNumber(counts.changedLines)}</strong> ${ownCounts ? 'cum' : 'lines'}</span>
     `;
+
+    if (ownCounts) {
+      const ownTitle = `Own changes against the stack parent: ${formatNumber(ownCounts.additions)} additions & ${formatNumber(ownCounts.deletions)} deletions across ${formatNumber(ownCounts.changedFiles)} files`;
+
+      html += `
+      <span>•</span>
+      <span title="${ownTitle}"><strong>${formatNumber(ownCounts.changedLines)}</strong> own</span>
+      `;
+    }
 
     if (stackInfo) {
       const badge = stackInfo.parentNumber

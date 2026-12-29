@@ -14,7 +14,9 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
 - Detects stacked pull requests on list views by comparing commit ancestry
   (a PR is stacked on another when the other's head commit appears in its
   commit list) and badges each stacked row with its position in the stack
-  and the PR it lands after, for example `⛓ 3/9 · after #166`
+  and the PR it lands after, for example `⛓ 3/9 · after #166`. For stacked
+  PRs it also shows the PR's own changed-line count against its stack
+  parent next to the cumulative count, for example `2,337 cum · 41 own`
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
