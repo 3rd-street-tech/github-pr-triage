@@ -72,6 +72,19 @@
       opacity: 0.55;
     }
 
+    .ghprcount-verdict-badge {
+      white-space: nowrap;
+    }
+
+    .ghprcount-verdict-approved {
+      color: var(--fgColor-success, #1a7f37);
+    }
+
+    .ghprcount-verdict-changes {
+      color: var(--fgColor-danger, #cf222e);
+      font-weight: 600;
+    }
+
     .ghprcount-row-metadata {
       display: flex;
       align-items: center;
@@ -1008,6 +1021,38 @@
     }
   }
 
+  async function renderVerdictInfo(items) {
+    // Third pass over the list rows: fetch each PR's standing verdict
+    // (one cached conversation-page fetch per PR, keyed by head) and
+    // re-render the rows that have one. Runs after the stack pass so
+    // the re-render reuses the stored stack, own-count, and chain-role
+    // data instead of dropping those decorations.
+    try {
+      await runWithConcurrency(
+        items,
+        async (item) => {
+          if (!item.counts) return;
+
+          try {
+            const info = await getPrCommitInfo(item.pr);
+            if (!info || !info.headSha) return;
+
+            const verdict = await getPrVerdict(item.pr, info.headSha);
+            if (!verdict) return;
+
+            item.verdict = verdict;
+            renderStatsIntoRow(item, item.counts, item.stackInfo, item.ownCounts, item.chainRole, verdict);
+          } catch (err) {
+            log('renderVerdictInfo: verdict fetch failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
+    } catch (err) {
+      log('renderVerdictInfo failed', err);
+    }
+  }
+
   function findFilesTab() {
     const selectors = [
       '#prs-files-anchor-tab',
@@ -1248,7 +1293,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, chainRole = item.chainRole) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, chainRole = item.chainRole, verdictInfo = item.verdict) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -1284,6 +1329,22 @@
       html += `
       <span>•</span>
       <span class="ghprcount-next-badge" title="Bottom of its stack: this is the one that can land next">▶ next to land</span>
+      `;
+    }
+
+    if (verdictInfo) {
+      const approved = verdictInfo.state === 'APPROVED';
+      const label = approved
+        ? (verdictInfo.current ? '✓ approved' : '✓ approved · stale head')
+        : (verdictInfo.current ? '✗ changes requested' : '✗ changes requested · stale head');
+      const cls = approved ? 'ghprcount-verdict-approved' : 'ghprcount-verdict-changes';
+      const detail = verdictInfo.perReviewer.map((v) =>
+        `${v.reviewer}: ${v.state === 'APPROVED' ? 'approved' : 'requested changes'} at ${v.commitSha ? v.commitSha.slice(0, 7) : 'unknown commit'} (${v.current ? 'current head' : 'stale head'})`
+      ).join('; ');
+
+      html += `
+      <span>•</span>
+      <span class="ghprcount-verdict-badge ${cls}" title="Standing review verdict — ${detail}">${label}</span>
       `;
     }
 
@@ -1337,6 +1398,8 @@
     );
 
     await renderStackInfo(items);
+
+    await renderVerdictInfo(items);
 
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }

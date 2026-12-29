@@ -19,6 +19,11 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   parent next to the cumulative count, for example `2,337 cum · 41 own`
 - Marks the bottom PR of each stack `▶ next to land` (the only one that
   can land next) and dims the rows above it in the stack
+- Shows each PR's standing review verdict (`✓ approved` /
+  `✗ changes requested`), flagging `· stale head` when the verdict was
+  submitted on a commit that is no longer the PR's head — the verdict
+  commit is read from the review's "View reviewed changes" link on the
+  conversation page
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
