@@ -680,55 +680,557 @@
     return { state, current, perReviewer };
   }
 
-  function extractMergeState(html) {
+  function extractMergeState(text) {
     // GitHub's merge box states mergeability in two long-standing
     // phrases; anything else (including no phrase at all) is unknown
     // and returns null, so the failure direction is a missing badge,
     // never an invented state. Only whitespace is normalized first,
     // because the rendered phrase can be split across lines or extra
-    // spaces; a phrase split by markup is not handled. When BOTH
-    // phrases occur, the one whose LAST occurrence is later in the
-    // document wins: the merge box renders last on the page, so its
-    // phrase wins over any earlier quote of the other phrase.
-    if (!html) return null;
-    const normalized = html.replace(/\s+/g, ' ').toLowerCase();
+    // spaces. When BOTH phrases occur, the one whose LAST occurrence
+    // is later wins. This matcher is only ever applied to the merge
+    // box's own text (see extractMergeBoxText), never to a whole
+    // page, so the document-order rule only arbitrates inside the
+    // box.
+    if (!text) return null;
+    const normalized = text.replace(/\s+/g, ' ').toLowerCase();
     const conflictIdx = normalized.lastIndexOf('this branch has conflicts that must be resolved');
     const cleanIdx = normalized.lastIndexOf('this branch has no conflicts with the base branch');
     if (conflictIdx === -1 && cleanIdx === -1) return null;
     return conflictIdx > cleanIdx ? 'conflict' : 'clean';
   }
 
-  function mergeStateFromConversation(html) {
-    // The merge box renders after the timeline, so the phrase search
-    // is bounded to the raw HTML after the last review/comment anchor:
-    // a comment quoting the merge-box phrase must not invent a
-    // conflict. With no anchor at all, the whole document is the tail.
-    if (!html) return null;
-    const lastReview = html.lastIndexOf('pullrequestreview-');
-    const lastComment = html.lastIndexOf('issuecomment-');
-    const cut = Math.max(lastReview, lastComment);
-    const tail = cut >= 0 ? html.slice(cut) : html;
-    return extractMergeState(tail);
+  function tokenizeHtml(html) {
+    // Tokenise a page into segments — { type: 'text' | 'tag' |
+    // 'nonmarkup', start, end } — covering the whole input. Tag
+    // segments also carry { name, closing, attrs }, with attrs a
+    // Map of lower-cased attribute name to value (first occurrence
+    // wins, as in browsers). Comments, the contents of raw-text
+    // elements (script, style, textarea, title, xmp, noscript,
+    // iframe, noembed, noframes), and template contents are
+    // 'nonmarkup': a browser does not treat them as page markup,
+    // so nothing inside them can locate, balance, or
+    // phrase-match. Foreign content is scoped differently: an
+    // svg or math subtree is opaque 'nonmarkup' BY DECISION.
+    // Browsers apply the foreign-content rules inside them
+    // (breakout start tags, integration points, non-inert
+    // templates), which this tokenizer does not model; the
+    // divergence is one-directional — nothing inside a foreign
+    // subtree is ever read, so it can only hide a state, never
+    // create one — and the merge box is never in foreign
+    // content in GitHub's UI. Everything else between
+    // markup is 'text'. Attribute values are consumed as units
+    // while tokenising, so tag-shaped text inside ANY element's
+    // attribute value is never mistaken for markup — the failure
+    // mode of scanning the raw string with patterns, which cannot
+    // tell an attribute value from the markup around it.
+    const RAW_TEXT = new Set([
+      'script', 'style', 'textarea', 'title', 'xmp', 'noscript',
+      'iframe', 'noembed', 'noframes',
+    ]);
+    // HTML recognises only these five characters as whitespace
+    // in tag syntax; JavaScript's \s also matches VT, NBSP, and
+    // other Unicode spaces, which a browser treats as part of a
+    // tag or attribute name.
+    const HTML_WS = /[\t\n\f\r ]/;
+    const segments = [];
+    const n = html.length;
+    let i = 0;
+    let textStart = 0;
+    const pushText = (end) => {
+      if (end > textStart) {
+        segments.push({ type: 'text', start: textStart, end });
+      }
+    };
+    const pushSeg = (seg) => {
+      pushText(seg.start);
+      segments.push(seg);
+      i = seg.end;
+      textStart = seg.end;
+    };
+    // Consume the tag that starts at lt ('<'), honouring quoted
+    // attribute values, and return its segment.
+    const consumeTag = (lt) => {
+      let j = lt + 1;
+      let closing = false;
+      if (html[j] === '/') {
+        closing = true;
+        j++;
+      }
+      const nameMatch = /^[a-zA-Z][^\t\n\f\r />]*/.exec(html.slice(j, j + 64));
+      const name = nameMatch ? nameMatch[0].toLowerCase() : '';
+      j += nameMatch ? nameMatch[0].length : 0;
+      const attrs = new Map();
+      let selfClosing = false;
+      while (j < n) {
+        while (j < n && HTML_WS.test(html[j])) j++;
+        if (j >= n) break;
+        if (html[j] === '>') {
+          j++;
+          break;
+        }
+        if (html[j] === '/') {
+          if (html[j + 1] === '>') {
+            selfClosing = true;
+            j += 2;
+            break;
+          }
+          j++;
+          continue;
+        }
+        const attrMatch = /^[^\t\n\f\r =/>]+/.exec(html.slice(j));
+        if (!attrMatch) {
+          j++;
+          continue;
+        }
+        const attrName = attrMatch[0].toLowerCase();
+        j += attrMatch[0].length;
+        while (j < n && HTML_WS.test(html[j])) j++;
+        let value = '';
+        if (html[j] === '=') {
+          j++;
+          while (j < n && HTML_WS.test(html[j])) j++;
+          const q = html[j];
+          if (q === '"' || q === "'") {
+            const closeQuote = html.indexOf(q, j + 1);
+            if (closeQuote === -1) {
+              value = html.slice(j + 1);
+              j = n;
+            } else {
+              value = html.slice(j + 1, closeQuote);
+              j = closeQuote + 1;
+            }
+          } else {
+            const valMatch = /^[^\t\n\f\r >]*/.exec(html.slice(j));
+            value = valMatch[0];
+            j += valMatch[0].length;
+          }
+        }
+        if (!attrs.has(attrName)) attrs.set(attrName, value);
+      }
+      return { type: 'tag', start: lt, end: j, name, closing, attrs, selfClosing };
+    };
+    // Whether the character at idx completes a tag name: it must
+    // be whitespace, '/', '>', or the end of the input.
+    const tagBoundaryAt = (idx) => {
+      const ch = html[idx];
+      return ch === undefined || ch === '>' || ch === '/' || HTML_WS.test(ch);
+    };
+    const isTagAt = (lt, name, closing) => {
+      let j = lt + 1;
+      if (closing) {
+        if (html[j] !== '/') return false;
+        j++;
+      }
+      if (html.slice(j, j + name.length).toLowerCase() !== name) {
+        return false;
+      }
+      return tagBoundaryAt(j + name.length);
+    };
+    const scriptContentEnd = (from) => {
+      // The end of a script element's content, honouring the
+      // tokenizer's escaped states: after '<!--' the script is
+      // escaped; a '<script' start tag inside it makes it
+      // double-escaped, and while double-escaped a '</script>'
+      // only drops back to escaped — it does not close the
+      // element. '-->' leaves the escaped states for plain script
+      // data. Returns where the closing '</script' starts, or n
+      // when the script never closes.
+      let state = 'data';
+      let j = from;
+      while (j < n) {
+        const lt = html.indexOf('<', j);
+        const commentEnd = html.indexOf('-->', j);
+        if (
+          state !== 'data' &&
+          commentEnd !== -1 &&
+          (lt === -1 || commentEnd < lt)
+        ) {
+          state = 'data';
+          j = commentEnd + 3;
+          continue;
+        }
+        if (lt === -1) return n;
+        if (state === 'data') {
+          if (html.startsWith('<!--', lt)) {
+            state = 'escaped';
+            j = lt + 4;
+            continue;
+          }
+          if (isTagAt(lt, 'script', true)) return lt;
+          j = lt + 1;
+        } else if (state === 'escaped') {
+          if (isTagAt(lt, 'script', true)) return lt;
+          if (isTagAt(lt, 'script', false)) {
+            state = 'double';
+            j = lt + 1;
+            continue;
+          }
+          j = lt + 1;
+        } else {
+          if (isTagAt(lt, 'script', true)) {
+            // Dropping out of double-escape does not consume the
+            // end tag: what follows its name is escaped-state
+            // script data, and a '<script' there re-enters
+            // double-escape.
+            state = 'escaped';
+            j = lt + 2 + 'script'.length;
+            continue;
+          }
+          j = lt + 1;
+        }
+      }
+      return n;
+    };
+    const rawTextContentEnd = (from, name) => {
+      // Where a raw-text / RCDATA element's content ends: the
+      // start of its own end tag (attributes or a solidus on the
+      // end tag are consumed by the main loop's tag parsing), or
+      // n when it never closes. Script content has the escaped
+      // states above; the others end at their first end tag.
+      if (name === 'script') return scriptContentEnd(from);
+      let j = from;
+      while (j < n) {
+        const lt = html.indexOf('<', j);
+        if (lt === -1) return n;
+        if (isTagAt(lt, name, true)) return lt;
+        j = lt + 1;
+      }
+      return n;
+    };
+    const foreignContentEnd = (from, name) => {
+      // Where an svg or math subtree ends. Foreign content is
+      // opaque to this tokenizer (see its header), so the scan
+      // only has to find the subtree's end without mistaking
+      // content for the end tag: comments (bogus comments
+      // included), CDATA sections, and raw-text contents are
+      // skipped as units, and nested elements of the same name
+      // are depth-counted.
+      let depth = 1;
+      let j = from;
+      while (j < n) {
+        const lt = html.indexOf('<', j);
+        if (lt === -1) return n;
+        if (html.startsWith('<!--', lt)) {
+          const cm = /--!?>/.exec(html.slice(lt + 2));
+          j = cm ? lt + 2 + cm.index + cm[0].length : n;
+          continue;
+        }
+        if (html.startsWith('<![CDATA[', lt)) {
+          const cd = html.indexOf(']]>', lt + 9);
+          j = cd === -1 ? n : cd + 3;
+          continue;
+        }
+        const c = html[lt + 1] || '';
+        if (
+          c === '!' ||
+          c === '?' ||
+          (c === '/' && !/[a-zA-Z]/.test(html[lt + 2] || ''))
+        ) {
+          // Bogus comment or declaration, as in the main loop:
+          // runs to the next '>', and an end tag inside it ends
+          // nothing.
+          const gt = html.indexOf('>', lt + 2);
+          j = gt === -1 ? n : gt + 1;
+          continue;
+        }
+        if (c === '/' || /[a-zA-Z]/.test(c)) {
+          const tag = consumeTag(lt);
+          if (tag.name === name) {
+            if (tag.closing) {
+              depth--;
+              if (depth === 0) return lt;
+            } else if (!tag.selfClosing) depth++;
+          }
+          j = tag.end;
+          if (!tag.closing && RAW_TEXT.has(tag.name)) {
+            j = rawTextContentEnd(j, tag.name);
+            if (j < n) j = consumeTag(j).end;
+          }
+          continue;
+        }
+        j = lt + 1;
+      }
+      return n;
+    };
+    while (i < n) {
+      const lt = html.indexOf('<', i);
+      if (lt === -1) break;
+      const c1 = html[lt + 1] || '';
+      if (html.startsWith('<!--', lt)) {
+        const closeMatch = /--!?>/.exec(html.slice(lt + 2));
+        pushSeg({
+          type: 'nonmarkup',
+          start: lt,
+          end: closeMatch
+            ? lt + 2 + closeMatch.index + closeMatch[0].length
+            : n,
+        });
+      } else if (
+        c1 === '!' ||
+        c1 === '?' ||
+        (c1 === '/' && !/[a-zA-Z]/.test(html[lt + 2] || ''))
+      ) {
+        // Doctype, processing instruction, or bogus comment: runs
+        // to the next '>'.
+        const gt = html.indexOf('>', lt + 2);
+        pushSeg({ type: 'nonmarkup', start: lt, end: gt === -1 ? n : gt + 1 });
+      } else if (c1 === '/' || /[a-zA-Z]/.test(c1)) {
+        const tag = consumeTag(lt);
+        pushSeg(tag);
+        if (!tag.closing && RAW_TEXT.has(tag.name)) {
+          // Raw-text / RCDATA content runs to the element's own
+          // end tag, which the main loop then emits as a tag.
+          const contentEnd = rawTextContentEnd(i, tag.name);
+          if (contentEnd > i) {
+            segments.push({ type: 'nonmarkup', start: i, end: contentEnd });
+            i = contentEnd;
+            textStart = contentEnd;
+          }
+        } else if (!tag.closing && tag.name === 'template') {
+          // Template contents are inert until cloned: one
+          // nonmarkup span, depth-counting nested templates
+          // (which never self-close).
+          let depth = 1;
+          let j = i;
+          const contentStart = i;
+          let contentEnd = n;
+          let closeEnd = n;
+          while (j < n) {
+            const t = html.indexOf('<', j);
+            if (t === -1) {
+              j = n;
+              break;
+            }
+            if (html.startsWith('<!--', t)) {
+              const cm = /--!?>/.exec(html.slice(t + 2));
+              j = cm ? t + 2 + cm.index + cm[0].length : n;
+              continue;
+            }
+            const tc = html[t + 1] || '';
+            if (
+              tc === '!' ||
+              tc === '?' ||
+              (tc === '/' && !/[a-zA-Z]/.test(html[t + 2] || ''))
+            ) {
+              // Bogus comment or declaration, as in the main
+              // loop: runs to the next '>', and a '</template>'
+              // inside it closes nothing.
+              const gt = html.indexOf('>', t + 2);
+              j = gt === -1 ? n : gt + 1;
+              continue;
+            }
+            if (tc === '/' || /[a-zA-Z]/.test(tc)) {
+              const inner = consumeTag(t);
+              if (!inner.closing && inner.name === 'plaintext') {
+                // Everything after <plaintext> is text; the
+                // template never closes.
+                contentEnd = n;
+                closeEnd = n;
+                j = n;
+                break;
+              }
+              if (inner.name === 'template') {
+                if (inner.closing) {
+                  depth--;
+                  if (depth === 0) {
+                    contentEnd = t;
+                    closeEnd = inner.end;
+                    j = inner.end;
+                    break;
+                  }
+                } else depth++;
+              }
+              j = inner.end;
+              if (!inner.closing && RAW_TEXT.has(inner.name)) {
+                // Raw-text content inside a template is content
+                // to a browser too: a '</template>' inside a
+                // script or textarea there closes nothing, so
+                // skip the element's content and its end tag.
+                j = rawTextContentEnd(j, inner.name);
+                if (j < n) j = consumeTag(j).end;
+              }
+              if (
+                !inner.closing &&
+                !inner.selfClosing &&
+                (inner.name === 'svg' || inner.name === 'math')
+              ) {
+                // Foreign subtrees are opaque, as in the main
+                // loop: a '</template>' inside one (in a CDATA
+                // section, say) closes nothing.
+                j = foreignContentEnd(j, inner.name);
+                if (j < n) j = consumeTag(j).end;
+              }
+            } else j = t + 1;
+          }
+          if (contentEnd > contentStart) {
+            segments.push({
+              type: 'nonmarkup',
+              start: contentStart,
+              end: contentEnd,
+            });
+          }
+          if (closeEnd > contentEnd) {
+            segments.push({
+              type: 'tag',
+              start: contentEnd,
+              end: closeEnd,
+              name: 'template',
+              closing: true,
+              attrs: new Map(),
+            });
+            i = closeEnd;
+            textStart = closeEnd;
+          } else {
+            i = n;
+            textStart = n;
+          }
+        } else if (
+          !tag.closing &&
+          !tag.selfClosing &&
+          (tag.name === 'svg' || tag.name === 'math')
+        ) {
+          // Foreign content is opaque: the subtree becomes one
+          // nonmarkup segment, and the main loop emits the end
+          // tag itself when it gets there.
+          const contentEnd = foreignContentEnd(i, tag.name);
+          if (contentEnd > i) {
+            segments.push({ type: 'nonmarkup', start: i, end: contentEnd });
+            i = contentEnd;
+            textStart = contentEnd;
+          }
+        } else if (!tag.closing && tag.name === 'plaintext') {
+          // Everything after <plaintext> is text by definition;
+          // the final pushText emits it as one text segment.
+          break;
+        }
+      } else {
+        // A '<' that starts no markup is literal text.
+        i = lt + 1;
+      }
+    }
+    pushText(n);
+    return segments;
   }
 
-  function resolveFragmentMergeState(html) {
-    // Decide what a /merge response may assert. A true merge-box
-    // fragment contains no timeline anchors, and its bounded result
-    // is final. A response WITH anchors is not a fragment at all —
-    // the endpoint redirected to the full conversation page — so it
-    // is held to the conversation page's rule: only 'clean' is
-    // accepted from it. A 'conflict' read from an anchored page is
-    // discarded (null), because the tail bound starts AT the last
-    // anchor, so a phrase quoted inside that last block is in the
-    // tail and, with no genuine merge-box phrase after it, would be
-    // the tail's last occurrence and invent a conflict. Discarding
-    // costs a badge when a redirected page's genuine merge box does
-    // say conflicts — the safe direction.
+  function findMatchingClose(segments, openIdx) {
+    // Index of the end tag matching the start tag at openIdx, or
+    // -1. Counts tag segments only, so balancing cannot be
+    // disturbed by text, attribute values, or nonmarkup contents.
+    // A self-closing marker on a div or section counts as an
+    // opening tag, as browsers treat it for these elements in
+    // HTML content.
+    const name = segments[openIdx].name;
+    let depth = 0;
+    for (let j = openIdx; j < segments.length; j++) {
+      const s = segments[j];
+      if (s.type !== 'tag' || s.name !== name) continue;
+      if (s.closing) {
+        depth--;
+        if (depth === 0) return j;
+      } else depth++;
+    }
+    return -1;
+  }
+
+  function segmentsText(html, segments, fromIdx, toIdx) {
+    // The text of a segment range: text segments only, joined the
+    // way textContent joins text nodes — except that entity
+    // references are not decoded, so a phrase GitHub wrote with
+    // an entity would be missed, never misread. Tag structure
+    // and attribute values are never part of it, so a status
+    // phrase carried in an attribute value inside the box cannot
+    // read as the box's state. Text content does include the
+    // text of hidden elements inside the box; that is accepted
+    // knowingly, since the box is GitHub's own server-rendered
+    // UI and nothing user-authored lives inside it.
+    let out = '';
+    for (let j = fromIdx; j <= toIdx && j < segments.length; j++) {
+      const s = segments[j];
+      if (s.type === 'text') out += html.slice(s.start, s.end);
+    }
+    return out;
+  }
+
+  function extractMergeBoxText(html) {
+    // The merge box's own text, or null when no box can be
+    // located. Boxes are found among parsed tag segments, by
+    // their parsed attributes: quoted text, other elements'
+    // attribute values, comments, scripts, and templates are
+    // different segment types and can neither locate a box nor
+    // contribute its text. The status phrases are matched
+    // against this text only (mergeStateFromMergeBox), so
+    // nothing outside the box can create or erase a state.
     if (!html) return null;
-    const state = mergeStateFromConversation(html);
-    const anchored = html.includes('pullrequestreview-') || html.includes('issuecomment-');
-    if (anchored) return state === 'clean' ? 'clean' : null;
-    return state;
+    const segments = tokenizeHtml(html);
+    const hasClass = (seg, token) =>
+      (seg.attrs.get('class') || '').split(/[\t\n\f\r ]+/).includes(token);
+    // Current UI: one mergebox container; a dedicated Conflicts
+    // section inside it, when present, is the authority.
+    for (let k = 0; k < segments.length; k++) {
+      const s = segments[k];
+      if (s.type !== 'tag' || s.closing || s.name !== 'div') continue;
+      if (s.attrs.get('data-testid') !== 'mergebox-border-container') {
+        continue;
+      }
+      const close = findMatchingClose(segments, k);
+      if (close === -1) continue;
+      for (let j = k + 1; j < close; j++) {
+        const t = segments[j];
+        if (
+          t.type === 'tag' &&
+          !t.closing &&
+          t.name === 'section' &&
+          t.attrs.get('aria-label') === 'Conflicts'
+        ) {
+          const sClose = findMatchingClose(segments, j);
+          if (sClose !== -1 && sClose <= close) {
+            return segmentsText(html, segments, j, sClose);
+          }
+        }
+      }
+      return segmentsText(html, segments, k, close);
+    }
+    // Classic UI: the timeline actions element holds one
+    // branch-action block per status area; the deployments
+    // block is a sibling of the merge block, so the text is the
+    // branch-action blocks' text only.
+    for (let k = 0; k < segments.length; k++) {
+      const s = segments[k];
+      if (s.type !== 'tag' || s.closing || s.name !== 'div') continue;
+      if (!hasClass(s, 'discussion-timeline-actions')) continue;
+      const close = findMatchingClose(segments, k);
+      if (close === -1) continue;
+      const parts = [];
+      for (let j = k + 1; j < close; j++) {
+        const t = segments[j];
+        if (
+          t.type === 'tag' &&
+          !t.closing &&
+          t.name === 'div' &&
+          hasClass(t, 'branch-action')
+        ) {
+          const bClose = findMatchingClose(segments, j);
+          if (bClose === -1 || bClose > close) break;
+          parts.push(segmentsText(html, segments, j, bClose));
+          j = bClose;
+        }
+      }
+      if (parts.length) return parts.join('\n');
+    }
+    return null;
+  }
+
+  function mergeStateFromMergeBox(html) {
+    // Merge state from the merge box's own text
+    // (extractMergeBoxText). This is the badge's only source:
+    // the /merge URL serves the conversation page itself in
+    // every variant ever measured (see getPrMergeState), and
+    // quoted phrases anywhere else on that page — comment
+    // bodies, commit messages — are outside the box and count
+    // for nothing in either direction.
+    const text = extractMergeBoxText(html);
+    if (text === null) return null;
+    return extractMergeState(text);
   }
 
   const VERDICT_FETCHED_AT = new Map();
@@ -787,25 +1289,19 @@
     // shared while in flight, trusted only for MIN_RUN_INTERVAL_MS
     // (merge state can change without a push to this branch, e.g. when
     // the base branch moves), re-fetched under a new key on a push.
-    // Authority split: (a) the conversation HTML the verdict pass
-    // already fetched and stashed in CONVO_HTML (keyed by PR and head,
-    // so a stash from a different head is simply absent), read through
-    // the tail-bounded mergeStateFromConversation — but the
-    // conversation page alone can NEVER produce the badge: only a
-    // 'clean' result is accepted from it (a wrong clean only ever
-    // costs a badge, the safe direction), while a conversation-derived
-    // 'conflict' is only a hint, because a comment quoting the phrase
-    // must not invent a conflict; (b) on 'conflict' or null from the
-    // conversation, the /merge response decides, read through
-    // resolveFragmentMergeState — a true fragment (no timeline
-    // anchors) is final, while a redirected full page (anchors
-    // present) is held to the same clean-only rule as the
-    // conversation page, since the tail bound cannot exclude a quote
-    // inside the last anchored block. The /merge
-    // fragment is auth-gated (unauthenticated it 302-redirects to the
-    // PR page), so its content is unverifiable from this environment;
-    // it is read with the same session fetch as every other surface.
-    // A null result means unknown -> no badge.
+    // The state is read from the conversation page's merge box
+    // only (mergeStateFromMergeBox): the box is authoritative for
+    // 'conflict' and 'clean' alike, and anything outside it —
+    // comments or commit messages quoting the merge phrases
+    // included — counts for nothing. Transport: the conversation
+    // HTML the verdict pass already fetched and stashed in
+    // CONVO_HTML (keyed by PR and head, so a stash from a different
+    // head is simply absent); when there is no stash, the
+    // conversation page is fetched directly. The /merge endpoint
+    // is no longer fetched: it redirects to this same page in
+    // every tested variant, so fetching the page by its own URL
+    // is equivalent and skips the redirect. A null result means
+    // unknown -> no badge.
     const cacheKey = `${pr.key}#merge#${headSha || 'nohead'}`;
     const fetchedAt = MERGE_FETCHED_AT.get(cacheKey) || 0;
     const fresh = Date.now() - fetchedAt < MIN_RUN_INTERVAL_MS;
@@ -820,12 +1316,11 @@
     const promise = (async () => {
       const stashKey = `${pr.key}#${headSha || 'nohead'}`;
       if (CONVO_HTML.has(stashKey)) {
-        const fromConvo = mergeStateFromConversation(CONVO_HTML.get(stashKey));
-        if (fromConvo === 'clean') return 'clean';
+        return mergeStateFromMergeBox(CONVO_HTML.get(stashKey));
       }
 
-      const html = await sessionFetchText(`${pr.basePath}/merge`);
-      return resolveFragmentMergeState(html);
+      const html = await sessionFetchText(`${pr.basePath}`);
+      return mergeStateFromMergeBox(html);
     })();
 
     CACHE.set(cacheKey, promise);
@@ -1734,9 +2229,8 @@
 
     // The conflicts pass runs after the verdict pass: it reuses the
     // conversation HTML the verdict pass stashed in CONVO_HTML, keyed
-    // by head. A conversation-derived 'clean' needs no extra fetch;
-    // a conversation-derived 'conflict' or an inconclusive tail is
-    // decided by the /merge fragment (see getPrMergeState).
+    // by head, and reads merge state from that page's merge box only
+    // (see getPrMergeState).
     await renderConflictInfo(items);
 
     // The rush toggle comes last: it reorders rows, so it is offered
