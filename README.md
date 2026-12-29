@@ -24,6 +24,11 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   submitted on a commit that is no longer the PR's head — the verdict
   commit is read from the review's "View reviewed changes" link on the
   conversation page
+- Adds a **Rush sort** toggle on list pages: reorders rows by own
+  lines ascending (cumulative lines when no own count is known, rows
+  whose counts failed last) so the smallest PRs float to the top;
+  toggling it off restores GitHub's order (rows' relative order
+  within their list group)
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
