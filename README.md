@@ -23,7 +23,7 @@ First install a userscript manager:
 
 Then install the script:
 
-**[Install github-pr-files-lines-count.user.js](https://raw.githubusercontent.com/bxthings/github-pr-files-lines-count/main/github-pr-files-lines-count.user.js)**
+**[Install github-pr-files-lines-count.user.js](https://raw.githubusercontent.com/3rd-street-tech/github-pr-triage/main/github-pr-files-lines-count.user.js)**
 
 ## What it looks like
 
@@ -80,7 +80,7 @@ If the script stops working:
 
 If something breaks or you have an idea for improvement, open an issue here:
 
-https://github.com/bxthings/github-pr-files-lines-count/issues
+https://github.com/3rd-street-tech/github-pr-triage/issues
 
 ## License
 

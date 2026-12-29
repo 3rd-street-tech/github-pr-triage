@@ -1,15 +1,15 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/bxthings/
-// @version      0.6.0
+// @version      0.7.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*/*/pull/*
 // @match        https://github.com/pulls/*
 // @grant        GM_addStyle
-// @homepageURL  https://github.com/bxthings/github-pr-files-lines-count
-// @supportURL   https://github.com/bxthings/github-pr-files-lines-count/issues
-// @downloadURL  https://raw.githubusercontent.com/bxthings/github-pr-files-lines-count/main/github-pr-files-lines-count.user.js
-// @updateURL    https://raw.githubusercontent.com/bxthings/github-pr-files-lines-count/main/github-pr-files-lines-count.user.js
+// @homepageURL  https://github.com/3rd-street-tech/github-pr-triage
+// @supportURL   https://github.com/3rd-street-tech/github-pr-triage/issues
+// @downloadURL  https://raw.githubusercontent.com/3rd-street-tech/github-pr-triage/main/github-pr-files-lines-count.user.js
+// @updateURL    https://raw.githubusercontent.com/3rd-street-tech/github-pr-triage/main/github-pr-files-lines-count.user.js
 // ==/UserScript==
 
 (function () {
