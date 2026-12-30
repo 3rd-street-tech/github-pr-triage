@@ -17,6 +17,11 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   and the PR it lands after, for example `⛓ 3/9 · after #166`. For stacked
   PRs it also shows the PR's own changed-line count against its stack
   parent next to the cumulative count, for example `2,337 cum · 41 own`
+- Shows each PR's standing review verdict (`✓ approved` /
+  `✗ changes requested`), flagging `· stale head` when the verdict was
+  submitted on a commit that is no longer the PR's head — the verdict
+  commit is read from the review's "View reviewed changes" link on the
+  conversation page
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
@@ -50,6 +55,12 @@ When GitHub provides a metadata section for the row, the script inserts the stat
 ## Notes
 
 - This script depends on GitHub’s DOM structure and may need updates if GitHub changes their UI.
+- Request load: each list row can cost several page fetches (files,
+  commits, compare, and — for the verdict badge — the conversation
+  page), and verdicts and commit info re-fetch after the script's
+  rerun interval. On long lists this adds up; it stays within the
+  script's concurrency cap, but heavy use could approach GitHub's
+  secondary rate limits.
 - It fetches pull request file-change pages using your current logged-in GitHub session in the browser.
 - To avoid excessive rerenders on GitHub’s SPA navigation, the script throttles repeat runs on the same page.
 
