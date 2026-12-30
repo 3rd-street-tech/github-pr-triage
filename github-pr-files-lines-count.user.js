@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/bxthings/
-// @version      0.7.0
+// @version      0.8.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*/*/pull/*
 // @match        https://github.com/pulls/*
@@ -60,6 +60,16 @@
 
     .ghprcount-stack-badge {
       white-space: nowrap;
+    }
+
+    .ghprcount-next-badge {
+      white-space: nowrap;
+      color: var(--fgColor-success, #1a7f37);
+      font-weight: 600;
+    }
+
+    .ghprcount-row-waiting {
+      opacity: 0.55;
     }
 
     .ghprcount-row-metadata {
@@ -464,6 +474,25 @@
     return result;
   }
 
+  function computeChainRoles(stacks) {
+    // stacks: the Map returned by buildStacks (chain members only).
+    // Within a chain, exactly the members with no listed parent can land
+    // next; every member above one of those is waiting on its parent.
+    // Returns a Map of key -> { next, waiting }. Branching is fine: a
+    // shared parent is next-to-land for both of its sub-chains, and both
+    // children are waiting on it.
+    const roles = new Map();
+
+    for (const [key, info] of stacks) {
+      if (!info) continue;
+      roles.set(key, info.parentKey
+        ? { next: false, waiting: true }
+        : { next: true, waiting: false });
+    }
+
+    return roles;
+  }
+
   function extractLineSummariesFromHtml(html) {
     // Diff summaries in GitHub's HTML come in two phrasings:
     //   "Lines changed: A additions & D deletions" — the phrasing the
@@ -610,13 +639,36 @@
         }
       }
 
+      // Chain roles: the parentless member of each chain is the only one
+      // that can land next; members above it are dimmed. The role is kept
+      // on the item so later render passes keep the marker, and the
+      // stack/own data is stored on the item for later passes (verdicts,
+      // sorting) to re-render from.
+      const roles = computeChainRoles(stacks);
+      for (const item of items) {
+        const role = roles.get(item.pr.key) || null;
+
+        item.chainRole = role;
+        if (item.row && item.row.classList) {
+          // Row elements are GitHub's and can be reused for a different
+          // PR across SPA navigation, so a row whose PR is in no chain
+          // (any more) must have both classes actively removed, not just
+          // left as they were. The classes are also gated on the counts
+          // render having succeeded: dimming a row whose stats failed
+          // would signal "waiting" with no badge anywhere to explain it.
+          item.row.classList.toggle('ghprcount-row-next', !!(role && role.next && item.counts));
+          item.row.classList.toggle('ghprcount-row-waiting', !!(role && role.waiting && item.counts));
+        }
+      }
+
       // Render the stack badges first; own counts then fill in per row as
       // each compare fetch resolves, so one slow compare cannot hold up
       // the rest of the stack decoration.
       for (const item of items) {
         const stackInfo = stacks.get(item.pr.key);
         if (stackInfo && item.counts) {
-          renderStatsIntoRow(item, item.counts, stackInfo, null);
+          item.stackInfo = stackInfo;
+          renderStatsIntoRow(item, item.counts, stackInfo, null, item.chainRole);
         }
       }
 
@@ -636,7 +688,8 @@
 
           try {
             const own = await getOwnCounts(item.pr, parentEntry.headSha, info.headSha);
-            renderStatsIntoRow(item, item.counts, stackInfo, own);
+            item.ownCounts = own;
+            renderStatsIntoRow(item, item.counts, stackInfo, own, item.chainRole);
           } catch (err) {
             log('renderStackInfo: own counts failed', item.pr.key, err);
           }
@@ -888,7 +941,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, chainRole = item.chainRole) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -917,6 +970,13 @@
       html += `
       <span>•</span>
       <span class="ghprcount-stack-badge" title="${title}">${badge}</span>
+      `;
+    }
+
+    if (chainRole && chainRole.next) {
+      html += `
+      <span>•</span>
+      <span class="ghprcount-next-badge" title="Bottom of its stack: this is the one that can land next">▶ next to land</span>
       `;
     }
 
