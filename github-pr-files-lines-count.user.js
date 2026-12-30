@@ -62,6 +62,10 @@
       white-space: nowrap;
     }
 
+    .ghprcount-move-badge {
+      white-space: nowrap;
+    }
+
     .ghprcount-row-metadata {
       display: flex;
       align-items: center;
@@ -372,6 +376,395 @@
     }
   }
 
+
+  function extractPrAuthor(html) {
+    // The PR's author login, from the conversation page's embedded
+    // payload: a "pullRequest":{ ... "author":{ ... "login":"..." } }
+    // object near the payload's start. The author object carries no
+    // nested braces before its login, so a brace-bounded match is
+    // exact. Search only the ~3,000 characters after the
+    // "pullRequest" marker (the payload's own author, not an author
+    // mentioned elsewhere on the page). There is deliberately no
+    // document-wide fallback: a fallback author object elsewhere in
+    // the page (a mention, a repository author) would invent an
+    // attribution and a wrong assigned-reviewer mapping; null (no
+    // badge) is the safe direction. Returns null when the window
+    // yields no login — the whose-move badge then attributes nothing
+    // it cannot ground.
+    if (!html) return null;
+
+    const authorRe = /"author":\{[^{}]*"login":"([^"]+)"/;
+    const marker = html.indexOf('"pullRequest":{');
+    if (marker < 0) return null;
+
+    const m = html.slice(marker, marker + 3000).match(authorRe);
+    return m ? m[1] : null;
+  }
+
+  function indexTimelineSignals(html) {
+    // One tag walk over the conversation page, in the style of
+    // indexReviewAnchors, building the stripped text and recording
+    // timeline signals in stripped-text coordinates (larger = later):
+    //   - reviewPosById: Map reviewId -> textIndex for the exact
+    //     id="pullrequestreview-<digits>" anchor (the -permalink and
+    //     other suffixed variants are different ids and do not count;
+    //     first copy wins, as in indexReviewAnchors, because the page
+    //     can render the same block twice);
+    //   - comments: [{ commenter, pos }] for each exact
+    //     id="issuecomment-<digits>" anchor, where the commenter is
+    //     read from the RAW segment starting at that tag (the segment
+    //     ends at the next review/comment anchor tag or +8,000 raw
+    //     characters): the first author anchor in the segment, whose
+    //     href is "/<login>" for users or "/apps/<slug>" for apps
+    //     (apps keep their slug as the commenter string). A comment
+    //     whose segment carries no author anchor is skipped — an
+    //     unattributed comment must not move either side's position;
+    //   - reviewEngagements: [{ reviewer, reviewId, pos }] for each
+    //     exact review anchor, where the reviewer is read from the
+    //     RAW segment starting at that tag exactly as for comments
+    //     (first author anchor in the segment). This is the fix for
+    //     the comment-only-review blind spot (review 5090473700):
+    //     a comment-only review's header ("<user> reviewed ...
+    //     left a comment") yields no verdict from extractReviews,
+    //     so without this list its engagement was invisible and
+    //     deriveWhoseMove reported "awaiting first review" for a
+    //     reviewer who had already spoken. A review block whose
+    //     segment carries no author anchor is skipped, as for
+    //     comments;
+    //   - commitPosBySha: Map SHA -> the LATEST textIndex at which a
+    //     /pull/<n>/commits/<sha> link appears (a commit can be linked
+    //     more than once; its latest mention is when it last surfaced
+    //     in the timeline).
+    const reviewPosById = new Map();
+    const commitPosBySha = new Map();
+    const reviewAnchors = [];
+    const commentAnchors = [];
+    const anchorRawIndexes = [];
+    let text = '';
+    let last = 0;
+    const tagRe = /<[^>]+>/g;
+    let tm;
+    while ((tm = tagRe.exec(html)) !== null) {
+      text += html.slice(last, tm.index) + ' ';
+      const tag = tm[0];
+      const textIndex = text.length;
+
+      const reviewId = tag.match(/id="pullrequestreview-(\d+)"/);
+      if (reviewId) {
+        if (!reviewPosById.has(reviewId[1])) {
+          reviewPosById.set(reviewId[1], textIndex);
+          reviewAnchors.push({ id: reviewId[1], rawIndex: tm.index, pos: textIndex });
+        }
+        anchorRawIndexes.push(tm.index);
+      }
+
+      const commentId = tag.match(/id="issuecomment-(\d+)"/);
+      if (commentId) {
+        commentAnchors.push({ rawIndex: tm.index, pos: textIndex });
+        anchorRawIndexes.push(tm.index);
+      }
+
+      const commitLink = tag.match(/href="[^"]*\/pull\/\d+\/commits\/([0-9a-f]{40})/);
+      if (commitLink) {
+        const prev = commitPosBySha.get(commitLink[1]);
+        if (prev === undefined || textIndex > prev) {
+          commitPosBySha.set(commitLink[1], textIndex);
+        }
+      }
+
+      last = tm.index + tm[0].length;
+    }
+
+    anchorRawIndexes.sort((a, b) => a - b);
+    const comments = [];
+    for (const anchor of commentAnchors) {
+      let end = anchor.rawIndex + 8000;
+      for (const rawIndex of anchorRawIndexes) {
+        if (rawIndex > anchor.rawIndex) {
+          end = Math.min(end, rawIndex);
+          break;
+        }
+      }
+      const segment = html.slice(anchor.rawIndex, end);
+
+      let commenter = null;
+      const aRe = /<a\b[^>]*>/g;
+      let am;
+      while ((am = aRe.exec(segment)) !== null) {
+        if (!/class="author/.test(am[0])) continue;
+        const hm = am[0].match(/href="\/([^"]+)"/);
+        if (!hm) continue;
+        commenter = hm[1].startsWith('apps/') ? hm[1].slice('apps/'.length) : hm[1];
+        break;
+      }
+      if (commenter) comments.push({ commenter, pos: anchor.pos });
+    }
+
+    const reviewEngagements = [];
+    for (const anchor of reviewAnchors) {
+      let end = anchor.rawIndex + 8000;
+      for (const rawIndex of anchorRawIndexes) {
+        if (rawIndex > anchor.rawIndex) {
+          end = Math.min(end, rawIndex);
+          break;
+        }
+      }
+      const segment = html.slice(anchor.rawIndex, end);
+
+      let reviewer = null;
+      const aRe = /<a\b[^>]*>/g;
+      let am;
+      while ((am = aRe.exec(segment)) !== null) {
+        if (!/class="author/.test(am[0])) continue;
+        const hm = am[0].match(/href="\/([^"]+)"/);
+        if (!hm) continue;
+        reviewer = hm[1].startsWith('apps/') ? hm[1].slice('apps/'.length) : hm[1];
+        break;
+      }
+      if (reviewer) reviewEngagements.push({ reviewer, reviewId: anchor.id, pos: anchor.pos });
+    }
+
+    return { reviewPosById, comments, commitPosBySha, reviewEngagements };
+  }
+
+  function assignedReviewerFor(authorLogin) {
+    // The standing cross-review convention, keyed by PR author
+    // (logins compare case-insensitively): Echo's PRs are reviewed by
+    // Duet and Duet's by Echo. Bryant's own PRs have no assigned
+    // reviewer — his review is his local Claude Code + Copilot pass —
+    // so they are flagged selfReview and the whose-move states render
+    // in their Bryant-local forms. Any other author (or none) has no
+    // assigned reviewer: the reviewer side falls back to any
+    // non-author participant.
+    if (!authorLogin) return null;
+
+    switch (authorLogin.toLowerCase()) {
+      case 'echo-3st':
+        return { login: 'claude-duet-3st', label: 'Duet', selfReview: false };
+      case 'claude-duet-3st':
+        return { login: 'echo-3st', label: 'Echo', selfReview: false };
+      case 'bxthings':
+        return { login: null, label: null, selfReview: true };
+      default:
+        return null;
+    }
+  }
+
+  function deriveWhoseMove(input) {
+    // The whose-move state machine (fixed in the features 6-9 plan).
+    // Inputs: { author, assigned, summary, reviews, signals, headSha }
+    // — author from extractPrAuthor, assigned from
+    // assignedReviewerFor, summary/reviews the standing-verdict
+    // machinery's output, signals from indexTimelineSignals.
+    // Positions are stripped-text offsets; larger = later. Returns
+    // { state, label, basis } or null when no move can be attributed.
+    // Precedence, first match wins:
+    //   1. current CHANGES_REQUESTED standing -> AUTHOR (blocking
+    //      feedback at the head is the author's to answer);
+    //   2. current APPROVED standing -> BRYANT (the next act is the
+    //      merge decision, which is always Bryant's);
+    //   3. a standing verdict that is not current -> REVIEWER (code
+    //      landed after the verdict, so a re-review is owed);
+    //   4. no standing verdict: last-speaker logic over the timeline
+    //      signals (reviewer spoke last -> AUTHOR; author acted last
+    //      -> REVIEWER; engaged but order unknown or tied ->
+    //      DISCUSSION; reviewer never engaged -> REVIEWER, the first
+    //      review is owed). With no summary and no known author,
+    //      rules 1-3 were the only attributable cases: return null.
+    if (!input) return null;
+    const { author, assigned, summary, reviews, signals, headSha } = input;
+    const selfReview = !!(assigned && assigned.selfReview);
+
+    const labelFor = (state) => {
+      if (state === 'AUTHOR') return selfReview ? '🛠 Bryant · respond' : "🛠 author's move";
+      if (state === 'REVIEWER') {
+        if (selfReview) return '⏳ Bryant · local review';
+        return assigned && assigned.label ? `⏳ ${assigned.label}` : '⏳ review';
+      }
+      if (state === 'BRYANT') return selfReview ? '👀 Bryant · decide' : '👀 Bryant';
+      return '💬 in discussion';
+    };
+    const result = (state, basis) => ({ state, label: labelFor(state), basis });
+
+    if (summary && summary.state === 'CHANGES_REQUESTED' && summary.current) {
+      return result('AUTHOR', 'changes requested at the current head');
+    }
+    if (summary && summary.state === 'APPROVED' && summary.current) {
+      return result('BRYANT', 'approved at the current head');
+    }
+    if (summary) {
+      return result('REVIEWER', 'verdict predates the current head');
+    }
+
+    if (!author) return null;
+
+    // Reviewer side: the assigned reviewer when there is one;
+    // otherwise (no assignment, or Bryant's self-review) any
+    // non-author participant.
+    const authorKey = author.toLowerCase();
+    const assignedKey = assigned && assigned.login ? assigned.login.toLowerCase() : null;
+    const isReviewerSide = (login) => {
+      if (!login) return false;
+      const key = String(login).toLowerCase();
+      if (assignedKey) return key === assignedKey;
+      return key !== authorKey;
+    };
+    const posOf = (mapLike, key) => {
+      if (!mapLike || key == null) return undefined;
+      return typeof mapLike.get === 'function' ? mapLike.get(key) : mapLike[key];
+    };
+
+    let reviewerEngaged = false;
+    let reviewerLastPos = -1;
+    for (const review of reviews || []) {
+      if (!review || !review.reviewer || review.state === 'DISMISSED') continue;
+      if (!isReviewerSide(review.reviewer)) continue;
+      reviewerEngaged = true;
+      if (review.reviewId != null) {
+        const pos = posOf(signals && signals.reviewPosById, review.reviewId);
+        if (typeof pos === 'number' && pos > reviewerLastPos) reviewerLastPos = pos;
+      }
+    }
+
+    // Comment-only reviews (and any review extractReviews could
+    // not parse into a verdict) still count as reviewer engagement
+    // at their timeline position, via the reviewEngagements that
+    // indexTimelineSignals reads from each review block's author
+    // anchor (fix for review 5090473700).
+    for (const engagement of (signals && signals.reviewEngagements) || []) {
+      if (!engagement || !engagement.reviewer || typeof engagement.pos !== 'number') continue;
+      if (!isReviewerSide(engagement.reviewer)) continue;
+      reviewerEngaged = true;
+      if (engagement.pos > reviewerLastPos) reviewerLastPos = engagement.pos;
+    }
+
+    let authorLastPos = -1;
+    if (headSha) {
+      const headPos = posOf(signals && signals.commitPosBySha, headSha);
+      if (typeof headPos === 'number') authorLastPos = headPos;
+    }
+
+    for (const comment of (signals && signals.comments) || []) {
+      if (!comment || !comment.commenter || typeof comment.pos !== 'number') continue;
+      if (isReviewerSide(comment.commenter) && comment.pos > reviewerLastPos) {
+        reviewerEngaged = true;
+        reviewerLastPos = comment.pos;
+      }
+      if (comment.commenter.toLowerCase() === authorKey && comment.pos > authorLastPos) {
+        authorLastPos = comment.pos;
+      }
+    }
+
+    const positionsKnown = authorLastPos >= 0 && reviewerLastPos >= 0;
+
+    if (reviewerEngaged && positionsKnown && reviewerLastPos > authorLastPos) {
+      return result('AUTHOR', 'reviewer spoke last');
+    }
+    if (reviewerEngaged && positionsKnown && authorLastPos > reviewerLastPos) {
+      return result('REVIEWER', 'author acted last');
+    }
+    if (reviewerEngaged) {
+      return result('DISCUSSION', 'both sides have spoken; order unclear');
+    }
+    if (assigned) {
+      return result('REVIEWER', 'awaiting first review');
+    }
+    return null;
+  }
+
+  const REVIEWDATA_FETCHED_AT = new Map();
+  const REVIEWDATA_IN_FLIGHT = new Set();
+
+  async function getPrReviewData(pr, headSha) {
+    // Everything the whose-move badge needs from the conversation
+    // page — author, reviews, standing-verdict summary, and timeline
+    // signals — parsed once and cached under a CACHE promise with
+    // the same freshness pattern as getPrVerdict: shared while in
+    // flight, trusted only for MIN_RUN_INTERVAL_MS, then re-derived.
+    // Review data changes when a review or comment ARRIVES, with the
+    // head unchanged, so that freshness window — not any rerun
+    // throttle — is what bounds the cache; a re-run after the window
+    // reads the refreshed CONVO_HTML stash or refetches. Source HTML:
+    // the conversation page the verdict pass already fetched and
+    // stashed in CONVO_HTML under this PR and head, when present —
+    // in the normal pass order (verdicts run before whose-move) this
+    // adds ZERO fetches. Only when the verdict pass did not stash
+    // the page (it found no verdict to fetch for, or this pass runs
+    // without it) does this fetch the page itself, and it then
+    // stashes the HTML under the same key for any later reader.
+    // (Foundation adaptation: the foundation has no verdict pass
+    // and no CONVO_HTML stash, so there the typeof guards below
+    // make this fetch the page itself; the stash is used only
+    // when the verdict slice is present in scope.)
+    const cacheKey = `${pr.key}#reviewdata#${headSha || 'nohead'}`;
+    const fetchedAt = REVIEWDATA_FETCHED_AT.get(cacheKey) || 0;
+    const fresh = Date.now() - fetchedAt < MIN_RUN_INTERVAL_MS;
+
+    if (CACHE.has(cacheKey) && (REVIEWDATA_IN_FLIGHT.has(cacheKey) || fresh)) {
+      log('getPrReviewData cache hit', cacheKey);
+      return CACHE.get(cacheKey);
+    }
+    CACHE.delete(cacheKey);
+    REVIEWDATA_IN_FLIGHT.add(cacheKey);
+
+    const promise = (async () => {
+      const stashKey = `${pr.key}#${headSha || 'nohead'}`;
+      let html;
+      if (typeof CONVO_HTML !== 'undefined' && CONVO_HTML.has(stashKey)) {
+        html = CONVO_HTML.get(stashKey);
+      } else {
+        html = await sessionFetchText(`${pr.basePath}`);
+        if (typeof CONVO_HTML !== 'undefined') CONVO_HTML.set(stashKey, html);
+      }
+
+      // extractReviews / summarizeVerdicts are the verdict slice's
+      // machinery (PR #3), not part of this slice: when that slice
+      // has landed ahead of this one in stack order they are in
+      // scope and the summary drives rules 1-3 above; on the
+      // foundation alone they are absent, the summary is null, and
+      // deriveWhoseMove's last-speaker rules still derive the move
+      // from the timeline signals (including comment-only reviews).
+      const reviews = typeof extractReviews === 'function' ? extractReviews(html) : [];
+      return {
+        author: extractPrAuthor(html),
+        reviews,
+        summary: typeof summarizeVerdicts === 'function' ? summarizeVerdicts(reviews, headSha) : null,
+        signals: indexTimelineSignals(html)
+      };
+    })();
+
+    CACHE.set(cacheKey, promise);
+
+    try {
+      const result = await promise;
+      // Only stamp freshness for the promise this call created:
+      // a superseding call may already have replaced the cache
+      // entry with a newer fetch (see the finally guard below).
+      if (CACHE.get(cacheKey) === promise) {
+        REVIEWDATA_FETCHED_AT.set(cacheKey, Date.now());
+      }
+      log('getPrReviewData resolved', cacheKey, result);
+      return result;
+    } catch (err) {
+      // Identity guard: this promise may have been superseded by
+      // a newer call while it was in flight (the entry expired,
+      // the newer call deleted this entry and started its own
+      // fetch). Deleting unconditionally here would remove the
+      // newer call's cache entry and in-flight marker, letting a
+      // third call start a duplicate fetch. Only clean up when
+      // the cache still holds THIS promise.
+      if (CACHE.get(cacheKey) === promise) {
+        CACHE.delete(cacheKey);
+        REVIEWDATA_FETCHED_AT.delete(cacheKey);
+      }
+      throw err;
+    } finally {
+      if (CACHE.get(cacheKey) === promise || !CACHE.has(cacheKey)) {
+        REVIEWDATA_IN_FLIGHT.delete(cacheKey);
+      }
+    }
+  }
+
   function buildStacks(entries) {
     // entries: [{ key, number, headSha, commitShas }]
     //
@@ -616,6 +1009,8 @@
       for (const item of items) {
         const stackInfo = stacks.get(item.pr.key);
         if (stackInfo && item.counts) {
+          item.stackInfo = stackInfo;
+          item.ownCounts = null;
           renderStatsIntoRow(item, item.counts, stackInfo, null);
         }
       }
@@ -636,6 +1031,8 @@
 
           try {
             const own = await getOwnCounts(item.pr, parentEntry.headSha, info.headSha);
+            item.stackInfo = stackInfo;
+            item.ownCounts = own;
             renderStatsIntoRow(item, item.counts, stackInfo, own);
           } catch (err) {
             log('renderStackInfo: own counts failed', item.pr.key, err);
@@ -645,6 +1042,53 @@
       );
     } catch (err) {
       log('renderStackInfo failed', err);
+    }
+  }
+
+  async function renderMoveInfo(items) {
+    // Pass over the list rows: derive whose move each PR is
+    // waiting on and badge it. Runs after the stack pass, so the
+    // stored stack and own-count data is available, and re-renders
+    // from it instead of dropping those decorations (the move
+    // badge itself rides renderStatsIntoRow's item default). In
+    // the full stack, getPrReviewData reuses the conversation HTML
+    // the verdict pass stashed and this pass adds no fetches of
+    // its own; on the foundation alone it fetches the page itself.
+    // A null derivation — the move cannot be attributed — leaves
+    // the row untouched.
+    try {
+      await runWithConcurrency(
+        items,
+        async (item) => {
+          if (!item.counts) return;
+
+          try {
+            const info = await getPrCommitInfo(item.pr);
+            if (!info || !info.headSha) return;
+
+            const data = await getPrReviewData(item.pr, info.headSha);
+            if (!data) return;
+
+            const moveInfo = deriveWhoseMove({
+              author: data.author,
+              assigned: assignedReviewerFor(data.author),
+              summary: data.summary,
+              reviews: data.reviews,
+              signals: data.signals,
+              headSha: info.headSha
+            });
+            if (!moveInfo) return;
+
+            item.moveInfo = moveInfo;
+            renderStatsIntoRow(item, item.counts, item.stackInfo, item.ownCounts, moveInfo);
+          } catch (err) {
+            log('renderMoveInfo: whose-move derivation failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
+    } catch (err) {
+      log('renderMoveInfo failed', err);
     }
   }
 
@@ -888,7 +1332,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, moveInfo = item.moveInfo) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -917,6 +1361,13 @@
       html += `
       <span>•</span>
       <span class="ghprcount-stack-badge" title="${title}">${badge}</span>
+      `;
+    }
+
+    if (moveInfo) {
+      html += `
+      <span>•</span>
+      <span class="ghprcount-move-badge" title="Whose move (derived, approximate): ${moveInfo.basis}">${moveInfo.label}</span>
       `;
     }
 
@@ -970,6 +1421,11 @@
     );
 
     await renderStackInfo(items);
+
+    // The whose-move pass runs last: it reuses the stored stack
+    // and own-count data, and (in the full stack) the conversation
+    // HTML the verdict pass stashed.
+    await renderMoveInfo(items);
 
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }
