@@ -1,4 +1,5 @@
-// computeChainRoles: which stack member can land next.
+// computeChainRoles: which listed stack member is at the bottom of
+// its listed stack (the badge's "bottom of listed stack").
 // Ported from the original node harness; assertions unchanged.
 const { loadFunctions } = require('./extract-functions');
 
@@ -73,5 +74,30 @@ describe('computeChainRoles', () => {
       A: { next: true, waiting: false },
       B: { next: false, waiting: true }
     });
+  });
+
+  it('filtered view: listed bottom of a partial chain is still only the listed bottom', () => {
+    // The parent P is not listed (filtered view), so B has no listed
+    // parent and C is listed above B. computeChainRoles is defined over
+    // the listed rows only: B is the bottom of the *listed* stack, and
+    // the badge wording says exactly that (bottom of listed stack) —
+    // it does not claim B can land before its unlisted parent.
+    expect(rolesFor([
+      E('B', 2, S('b'), [S('p'), S('b')]),
+      E('C', 3, S('c'), [S('p'), S('b'), S('c')])
+    ])).toEqual({
+      B: { next: true, waiting: false },
+      C: { next: false, waiting: true }
+    });
+  });
+});
+
+describe('badge wording guard', () => {
+  it('says bottom of listed stack, never next to land', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'github-pr-files-lines-count.user.js'), 'utf8');
+    expect(src).toContain('bottom of listed stack');
+    expect(src).not.toContain('▶ next to land');
   });
 });

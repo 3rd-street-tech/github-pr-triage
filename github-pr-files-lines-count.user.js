@@ -72,6 +72,10 @@
       opacity: 0.55;
     }
 
+    .ghprcount-row-next {
+      opacity: 1;
+    }
+
     .ghprcount-row-metadata {
       display: flex;
       align-items: center;
@@ -476,8 +480,11 @@
 
   function computeChainRoles(stacks) {
     // stacks: the Map returned by buildStacks (chain members only).
-    // Within a chain, exactly the members with no listed parent can land
-    // next; every member above one of those is waiting on its parent.
+    // Within a chain, exactly the members with no listed parent are the
+    // bottom of the listed stack; every member above one of those is
+    // waiting on its parent. (Listed rows only: a parent filtered out of
+    // the view is invisible here, so the badge says "bottom of listed
+    // stack", not "next to land".)
     // Returns a Map of key -> { next, waiting }. Branching is fine: a
     // shared parent is next-to-land for both of its sub-chains, and both
     // children are waiting on it.
@@ -639,8 +646,8 @@
         }
       }
 
-      // Chain roles: the parentless member of each chain is the only one
-      // that can land next; members above it are dimmed. The role is kept
+      // Chain roles: the parentless member of each chain is the bottom
+      // of the listed stack; members above it are dimmed. The role is kept
       // on the item so later render passes keep the marker, and the
       // stack/own data is stored on the item for later passes (verdicts,
       // sorting) to re-render from.
@@ -976,7 +983,7 @@
     if (chainRole && chainRole.next) {
       html += `
       <span>•</span>
-      <span class="ghprcount-next-badge" title="Bottom of its stack: this is the one that can land next">▶ next to land</span>
+      <span class="ghprcount-next-badge" title="Bottom of its stack among the rows listed here; a stack parent filtered out of this view would still have to land first">▶ bottom of listed stack</span>
       `;
     }
 
@@ -1000,6 +1007,16 @@
 
   async function renderPullListPage() {
     const items = findPullListItems();
+
+    // Rows are GitHub's and can be reused for a different PR across SPA
+    // navigation; clear any chain-role classes up front so a reused row
+    // never shows the previous PR's marker while this pass is loading.
+    // renderStackInfo sets them again for the rows that earn them.
+    for (const item of items) {
+      if (item.row && item.row.classList) {
+        item.row.classList.remove('ghprcount-row-next', 'ghprcount-row-waiting');
+      }
+    }
 
     if (!items.length) {
       warn('renderPullListPage: no PR rows found');
