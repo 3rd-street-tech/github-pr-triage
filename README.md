@@ -69,6 +69,26 @@ The script is a single userscript file:
 
 If you want to modify it locally, edit the script and reinstall or update it in your userscript manager.
 
+## Testing
+
+The pure functions are covered by a vitest suite in `test/`:
+
+```sh
+npm ci
+npm test
+```
+
+The shipped file stays a single self-contained userscript with no
+test hook: the suite slices the named function declarations out of
+the shipped source and exercises them directly (see
+`test/extract-functions.js`), against captured GitHub HTML in
+`test/fixtures/` whose expected values are the REST API's ground
+truth where a comparison exists. The suites run in node. If a
+function is renamed or stops being a top-level declaration,
+extraction throws and the suite fails loudly rather than silently
+testing nothing. Tests for a feature land with that feature's pull
+request, not in this foundation suite.
+
 ## Troubleshooting
 
 If the script stops working:
