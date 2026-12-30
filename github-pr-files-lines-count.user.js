@@ -523,7 +523,12 @@
     // two is the parent head itself. (When a parent is rebased away, its
     // new head no longer appears in this PR's commits, no stack is
     // detected, and no own count is shown.) The cache key carries both
-    // heads, so a push to either branch re-fetches under a new key.
+    // heads, so a push to either branch re-fetches under a new key —
+    // but the heads themselves come from the #commits cache entry,
+    // which is fetched once per page lifetime, so a push is picked up
+    // only on a full page load; returning to the list by in-page
+    // navigation can show the previous stack and own counts until
+    // then.
     const cacheKey = `${pr.key}#own#${parentHeadSha}...${headSha}`;
 
     if (CACHE.has(cacheKey)) {
@@ -535,8 +540,10 @@
       const range = `${parentHeadSha}...${headSha}`;
       const comparePath = `/${pr.owner}/${pr.repo}/compare/${range}`;
 
-      // The file-list fragment is the verified surface for the diff, so it
-      // is tried first; the compare page itself is the fallback for UI
+      // The compare page is fetched first: its HTML is where the
+      // file-list fragment URL normally comes from. The fragment is
+      // then the primary extraction surface (it is the verified one);
+      // the compare page HTML already in hand is the fallback for UI
       // variants that render the diff inline.
       const pageHtml = await sessionFetchText(comparePath);
       const fragmentUrl = findCompareFileListUrl(pageHtml, pr, range);
