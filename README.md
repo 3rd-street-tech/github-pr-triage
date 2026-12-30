@@ -17,6 +17,12 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   and the PR it lands after, for example `⛓ 3/9 · after #166`. For stacked
   PRs it also shows the PR's own changed-line count against its stack
   parent next to the cumulative count, for example `2,337 cum · 41 own`
+- Adds a **Rush sort** toggle on list pages: reorders rows by own
+  lines ascending (cumulative lines when no own count is known, rows
+  whose counts failed last) so the smallest PRs float to the top;
+  stacked PRs stay together in stack order, placed by the stack's
+  smallest own count, and toggling it off restores GitHub's order
+  (rows' relative order within their list group)
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
