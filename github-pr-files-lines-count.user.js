@@ -565,17 +565,43 @@
     }
   }
 
+  function itemsInMultiPrRepos(items) {
+    // A stack needs two listed PRs in one repository, so only PRs in
+    // repos with two or more listed PRs can ever produce a stack badge.
+    // Grouping is a property of the repo group, not of the individual
+    // row. Pure helper so the skip decision is unit-testable.
+    const repoSizes = new Map();
+    for (const item of items) {
+      const repoKey = `${item.pr.owner}/${item.pr.repo}`;
+      repoSizes.set(repoKey, (repoSizes.get(repoKey) || 0) + 1);
+    }
+    return items.filter(
+      (item) => repoSizes.get(`${item.pr.owner}/${item.pr.repo}`) >= 2
+    );
+  }
+
   async function renderStackInfo(items) {
-    // Second pass over the list rows: fetch each PR's commit list (one
-    // extra cached fetch per PR), derive stacks from commit ancestry, and
-    // re-render the rows that turn out to be stacked. Fork-based stacks
-    // keep base=main, so GitHub's UI shows no stack structure; ancestry is
-    // the only place the relationship exists.
+    // Second pass over the list rows: fetch the commit list of each PR
+    // that could be in a stack (one extra cached fetch per such PR),
+    // derive stacks from commit ancestry, and re-render the rows that
+    // turn out to be stacked. Fork-based stacks keep base=main, so
+    // GitHub's UI shows no stack structure; ancestry is the only place
+    // the relationship exists.
+    // The fetch is skipped for a repository with a single listed PR:
+    // its commit page could never produce a badge here. Scope of the
+    // saving, stated accurately: in this script renderStackInfo is
+    // the only caller of getPrCommitInfo, so the skip does save that
+    // PR's one commits-page fetch. If a later pass is added that
+    // needs only a PR's head SHA, it must take the head SHA from a
+    // page already in hand (for example the files page or the
+    // conversation payload) rather than calling getPrCommitInfo, or
+    // this saving disappears — the stack pass itself still needs
+    // the full commit list for ancestry, not just the head SHA.
     try {
       const infos = new Map();
 
       await runWithConcurrency(
-        items,
+        itemsInMultiPrRepos(items),
         async (item) => {
           try {
             infos.set(item.pr.key, await getPrCommitInfo(item.pr));
