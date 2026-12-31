@@ -648,7 +648,12 @@
     }
   }
 
-  function findFilesTab() {
+  function findFilesTab(pr) {
+    // After a client-side navigation the page being left can still be on
+    // screen, so only accept a tab that links into the current PR. GitHub
+    // owner and repo names are case-insensitive, and the URL may not use
+    // the canonical case the tab links do.
+    const prefix = `${pr.basePath}/`.toLowerCase();
     const selectors = [
       '#prs-files-anchor-tab',
       'a[href$="/changes"]',
@@ -662,12 +667,37 @@
     ];
 
     for (const selector of selectors) {
-      const el = document.querySelector(selector);
-      log('findFilesTab selector', selector, !!el);
-      if (el) return el;
+      for (const el of document.querySelectorAll(selector)) {
+        const href = el.closest('a[href]')?.getAttribute('href');
+        if (!href) continue;
+
+        let pathname;
+        try {
+          pathname = new URL(href, location.origin).pathname;
+        } catch {
+          continue;
+        }
+
+        if (pathname.toLowerCase().startsWith(prefix)) return el;
+      }
     }
 
     return null;
+  }
+
+  async function waitForFilesTab(pr, isStillCurrent, timeoutMs = 10_000, intervalMs = 250) {
+    // GitHub's Turbo navigation changes the URL when the visit starts,
+    // before the new page renders, so the tab can appear only later.
+    // Stop early once the user has moved on to another page.
+    const deadline = Date.now() + timeoutMs;
+
+    for (;;) {
+      if (!isStillCurrent()) return null;
+      const tab = findFilesTab(pr);
+      if (tab) return tab;
+      if (Date.now() >= deadline) return null;
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
   }
 
   function updateFilesTab(tab, counts) {
@@ -767,7 +797,13 @@
 
     try {
       const counts = await getPrCounts(pr);
-      const tab = findFilesTab();
+      const isStillCurrent = () => parsePrFromPath(location.pathname)?.key === pr.key;
+      const tab = await waitForFilesTab(pr, isStillCurrent);
+
+      if (!isStillCurrent()) {
+        log('renderIndividualPrPage: navigated away before render', pr.key);
+        return;
+      }
 
       if (!tab) {
         warn('renderIndividualPrPage: files tab not found');
