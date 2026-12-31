@@ -43,6 +43,20 @@ Then install the script:
 
 **[Install github-pr-files-lines-count.user.js](https://raw.githubusercontent.com/3rd-street-tech/github-pr-triage/main/github-pr-files-lines-count.user.js)**
 
+### Upgrading from an install made before the namespace change
+
+The script's `@namespace` changed from `https://github.com/bxthings/`
+to `https://github.com/3rd-street-tech/`. Userscript managers identify
+a script by its name plus namespace, so they treat the current script
+as a different script from an older install. To upgrade:
+
+1. Install the script fresh from the link above.
+2. Delete the old copy in Tampermonkey or Violentmonkey (the one whose
+   namespace is `https://github.com/bxthings/`).
+
+Without step 2, both copies run on the same pull request pages and
+repeat each other's fetches and page updates.
+
 ## What it looks like
 
 On individual pull requests, the **Files changed** tab is updated to show file and line counts.
