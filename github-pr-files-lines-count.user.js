@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.0
+// @version      0.7.1
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
-// @match        https://github.com/*/*/pull/*
-// @match        https://github.com/pulls/*
+// @match        https://github.com/*
+// @noframes
 // @grant        GM_addStyle
 // @homepageURL  https://github.com/3rd-street-tech/github-pr-triage
 // @supportURL   https://github.com/3rd-street-tech/github-pr-triage/issues
