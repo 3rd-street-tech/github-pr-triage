@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
-// @namespace    https://github.com/bxthings/
+// @namespace    https://github.com/3rd-street-tech/
 // @version      0.16.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*/*/pull/*
