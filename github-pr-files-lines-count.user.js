@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.0
+// @version      0.9.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*/*/pull/*
 // @match        https://github.com/pulls/*
@@ -60,6 +60,19 @@
 
     .ghprcount-stack-badge {
       white-space: nowrap;
+    }
+
+    .ghprcount-verdict-badge {
+      white-space: nowrap;
+    }
+
+    .ghprcount-verdict-approved {
+      color: var(--fgColor-success, #1a7f37);
+    }
+
+    .ghprcount-verdict-changes {
+      color: var(--fgColor-danger, #cf222e);
+      font-weight: 600;
     }
 
     .ghprcount-row-metadata {
@@ -343,13 +356,28 @@
     return headIdx >= 0 ? commitShas.slice(0, headIdx + 1) : commitShas;
   }
 
-  async function getPrCommitInfo(pr) {
-    const cacheKey = `${pr.key}#commits`;
+  const COMMIT_INFO_FETCHED_AT = new Map();
+  const COMMIT_INFO_IN_FLIGHT = new Set();
 
-    if (CACHE.has(cacheKey)) {
+  async function getPrCommitInfo(pr) {
+    // The #commits cache carries the same TTL as verdicts
+    // (MIN_RUN_INTERVAL_MS): the head read here feeds the verdict
+    // badge's stale-head check, so a head cached forever would judge
+    // a verdict current against a pre-push head until a full reload
+    // (Duet blocking finding on PR #3). Within the TTL, and while a
+    // fetch is in flight, the cached promise is shared; after the
+    // TTL the commits page is re-fetched and the head refreshes.
+    // A failed fetch is not cached: the next call retries.
+    const cacheKey = `${pr.key}#commits`;
+    const fetchedAt = COMMIT_INFO_FETCHED_AT.get(cacheKey) || 0;
+    const fresh = Date.now() - fetchedAt < MIN_RUN_INTERVAL_MS;
+
+    if (CACHE.has(cacheKey) && (COMMIT_INFO_IN_FLIGHT.has(cacheKey) || fresh)) {
       log('getPrCommitInfo cache hit', cacheKey);
       return CACHE.get(cacheKey);
     }
+    CACHE.delete(cacheKey);
+    COMMIT_INFO_IN_FLIGHT.add(cacheKey);
 
     const promise = (async () => {
       const html = await sessionFetchText(`${pr.basePath}/commits`);
@@ -364,13 +392,334 @@
 
     try {
       const result = await promise;
+      COMMIT_INFO_FETCHED_AT.set(cacheKey, Date.now());
       log('getPrCommitInfo resolved', cacheKey, result);
       return result;
     } catch (err) {
       CACHE.delete(cacheKey);
+      COMMIT_INFO_FETCHED_AT.delete(cacheKey);
       throw err;
+    } finally {
+      COMMIT_INFO_IN_FLIGHT.delete(cacheKey);
     }
   }
+
+  function indexReviewAnchors(html) {
+    // One pass over the page building its tag-stripped text and
+    // recording anchor positions in both coordinate systems: raw HTML
+    // offsets (for link extraction) and stripped-text offsets (for
+    // phrase search and event ordering). Review anchors are deduped by
+    // id, first copy wins — the page can render the same block twice
+    // (verified on microsoft/vscode#300000, where review 3909527068's
+    // anchor appears at two offsets). blockAnchors records EVERY
+    // id-bearing tag (the dismissal rule needs any intervening
+    // id-bearing element to disqualify, including block types known
+    // only by their id), while blockStarts records only ids matching
+    // a timeline-item pattern (review, event, comment, issue, thread,
+    // and the GraphQL node-id forms IC_/PRR_/PR_ seen on the live
+    // page) and bounds the verdict window so a following timeline
+    // item cannot supply this block's phrase or label.
+    const anchors = [];
+    const blockAnchors = [];
+    const blockStarts = [];
+    const seen = new Set();
+    // (Numeric patterns are end-anchored: pullrequestreview-<id>-permalink
+    // is part of its own block's header, not a new block.)
+    const BLOCK_START_RE = /^(?:pullrequestreview-\d+$|event-\d+$|issuecomment-\d+$|issue-\d+$|commitcomment-\d+$|review-thread-or-comment-id-|IC_kw|PRR_kw|PR_kw)/;
+    let text = '';
+    let last = 0;
+    const tagRe = /<[^>]+>/g;
+    let tm;
+    while ((tm = tagRe.exec(html)) !== null) {
+      text += html.slice(last, tm.index) + ' ';
+      const tag = tm[0];
+
+      const anyId = tag.match(/id="([^"]+)"/);
+      if (anyId) {
+        // Every id-bearing tag is a potential block boundary for the
+        // dismissal rule: kinds are 'review' and 'event'; anything
+        // else (comments, issues, thread containers, and block types
+        // this script does not know by name) is 'other' and still
+        // breaks a dismissal's header position.
+        const kind = anyId[1].startsWith('pullrequestreview-')
+          ? 'review'
+          : anyId[1].startsWith('event-') ? 'event' : 'other';
+        blockAnchors.push({ kind, textIndex: text.length });
+        if (BLOCK_START_RE.test(anyId[1])) {
+          blockStarts.push({ textIndex: text.length });
+        }
+
+        const reviewId = tag.match(/id="pullrequestreview-(\d+)"/);
+        if (reviewId && !seen.has(reviewId[1])) {
+          seen.add(reviewId[1]);
+          anchors.push({ id: reviewId[1], rawIndex: tm.index, textIndex: text.length });
+        }
+      }
+
+      last = tm.index + tm[0].length;
+    }
+    text += html.slice(last);
+
+    return { text, anchors, blockAnchors, blockStarts };
+  }
+
+  function parseReviewHeader(textWindow) {
+    // The verdict phrase in a review block's header names the reviewer
+    // ("<user> approved these changes"). Take the EARLIEST of the
+    // three phrases in the window: the header precedes the body, so
+    // the first phrase is the block's own verdict, and a body quoting
+    // an earlier verdict ("note: bob approved these changes, but...")
+    // cannot invert or steal it. The caller passes only the header
+    // region (see extractReviews for how it is bounded).
+    const phrases = [
+      { re: /([A-Za-z0-9-]+(?:\[bot\])?)\s+approved\s+these\s+changes/, state: 'APPROVED' },
+      { re: /([A-Za-z0-9-]+(?:\[bot\])?)\s+requested\s+changes/, state: 'CHANGES_REQUESTED' },
+      { re: /([A-Za-z0-9-]+(?:\[bot\])?)\s+commented/, state: 'COMMENTED' }
+    ];
+
+    let best = null;
+    for (const p of phrases) {
+      const m = textWindow.match(p.re);
+      if (m && (!best || m.index < best.index)) {
+        best = { reviewer: m[1], state: p.state, index: m.index, length: m[0].length };
+      }
+    }
+
+    return best;
+  }
+
+  function extractReviewCommit(html, anchor, nextRawIndex) {
+    // The commit the verdict was submitted on: the block's "View
+    // reviewed changes" link, which points at /pull/<n>/files/<sha>.
+    // The search is bounded by the next review's anchor as well as by
+    // ~6,000 raw characters (the link sits within ~5,000 on the
+    // verified live example), so a block with no link of its own can
+    // never steal a later REVIEW block's commit. (Non-review content
+    // inside the window — a comment quoted within this block, say —
+    // is not bounded away; the fallbacks below can pick a files link
+    // from it.) Within the window, prefer a files link whose own
+    // anchor text is the reviewed-changes label; fall back to the
+    // window's first files link, then its first commits link. Returns
+    // null when the block carries no commit link.
+    const end = Math.min(anchor.rawIndex + 6000, nextRawIndex == null ? Infinity : nextRawIndex);
+    const segment = html.slice(anchor.rawIndex, end);
+    const linkRe = /href="[^"]*\/pull\/\d+\/files\/([0-9a-f]{40})"/g;
+    let lm;
+    let firstSha = null;
+    while ((lm = linkRe.exec(segment)) !== null) {
+      if (!firstSha) firstSha = lm[1];
+      const tagEnd = segment.indexOf('>', lm.index);
+      const close = tagEnd >= 0 ? segment.indexOf('</a>', tagEnd) : -1;
+      const anchorText = tagEnd >= 0 && close >= 0 && close - tagEnd < 500
+        ? segment.slice(tagEnd + 1, close).replace(/<[^>]+>/g, ' ')
+        : '';
+      if (/view\s+reviewed\s+changes/i.test(anchorText)) return lm[1];
+    }
+    if (firstSha) return firstSha;
+
+    const cm = segment.match(/\/pull\/\d+\/commits\/([0-9a-f]{40})/);
+    return cm ? cm[1] : null;
+  }
+
+  function extractReviews(html) {
+    // Review verdicts live in the conversation page's timeline as
+    // blocks anchored by id="pullrequestreview-<id>". Verified against
+    // the REST API on a live public PR (microsoft/vscode#300000): the
+    // approval block for review 3910041141 shows "roblourens approved
+    // these changes" and its "View reviewed changes" link carries
+    // 92425b9160a60ef2e8b5dca749cb01d3669b8404 — exactly the review's
+    // commit_id in the API. Returns [{ reviewId, reviewer, state,
+    // commitSha }] in document order, including DISMISSED entries from
+    // dismissal timeline items.
+    //
+    // A block yields a verdict only when its header checks out
+    // structurally, in stripped-text coordinates measured on the live
+    // fixture (phrase at 86, label at 338, phrase-to-label gap 181):
+    //   - the "View reviewed changes" label appears within 1,000
+    //     characters of the block's anchor (a block with no label in
+    //     range yields nothing — there is no fallback window into the
+    //     body);
+    //   - the verdict phrase appears within the first 300 characters
+    //     (the header's opening: avatar, name, phrase);
+    //   - the phrase ends within 400 characters before the label
+    //     (the date sits between them).
+    // Anything failing a bound is skipped, so the failure direction
+    // is a missed verdict, not an invented one. Residual, stated
+    // plainly: a verdict-less block whose body opens (within its
+    // first 300 characters) by quoting a verdict phrase, with the
+    // label text quoted within 400 characters after it, would be
+    // misread as a verdict — no purely textual bound separates that
+    // from a real header. Text from any FOLLOWING timeline item is
+    // excluded by the block-start bound below; a following item whose
+    // id matches no known timeline pattern would not be.
+    const { text, anchors, blockAnchors, blockStarts } = indexReviewAnchors(html);
+    const events = [];
+
+    for (let i = 0; i < anchors.length; i++) {
+      const anchor = anchors[i];
+      const nextAnchor = i + 1 < anchors.length ? anchors[i + 1] : null;
+      const nextStart = blockStarts.find((b) => b.textIndex > anchor.textIndex);
+      const windowEnd = Math.min(
+        anchor.textIndex + 1500,
+        nextAnchor ? nextAnchor.textIndex : Infinity,
+        nextStart ? nextStart.textIndex : Infinity
+      );
+      const windowText = text.slice(anchor.textIndex, windowEnd);
+      const labelAt = windowText.search(/view\s+reviewed\s+changes/i);
+      if (labelAt < 0 || labelAt > 1000) continue;
+
+      const header = parseReviewHeader(windowText.slice(0, labelAt));
+      if (!header) continue;
+      if (header.index >= 300) continue;
+      if (labelAt - (header.index + header.length) > 400) continue;
+
+      events.push({
+        pos: anchor.textIndex,
+        entry: {
+          reviewId: anchor.id,
+          reviewer: header.reviewer.replace(/\[bot\]$/, ''),
+          state: header.state,
+          commitSha: extractReviewCommit(html, anchor, nextAnchor ? nextAnchor.rawIndex : null)
+        }
+      });
+    }
+
+    // Dismissals are separate timeline items ("<user> dismissed
+    // <reviewer>'s stale review"). The rule the code enforces: a
+    // dismissal phrase counts only when the nearest preceding
+    // id-bearing tag is an event anchor and the phrase starts within
+    // 300 stripped-text characters after it. Any other id-bearing tag
+    // in between disqualifies it — another block (review, comment, or
+    // a type known only by its id), and also an id-bearing element
+    // INSIDE the same event item before its text (the live page is
+    // full of intra-block ids: permalinks, tooltips, icon buttons).
+    // That direction fails safe: genuine dismissals are missed, and a
+    // dismissed verdict then keeps standing. The phrasing itself is PATTERN-UNVERIFIED against a
+    // live page (no public dismissal example was available when this
+    // was written); if the real wording differs, dismissals are missed
+    // and a dismissed verdict keeps standing. The summarizer's
+    // DISMISSED handling is unit-tested independently.
+    const dismissRe = /([A-Za-z0-9-]+(?:\[bot\])?)\s+dismissed\s+([A-Za-z0-9-]+(?:\[bot\])?)['\u2019]s\s+(?:stale\s+)?review/g;
+    let dm;
+    while ((dm = dismissRe.exec(text)) !== null) {
+      let nearest = null;
+      for (const b of blockAnchors) {
+        if (b.textIndex > dm.index) break;
+        nearest = b;
+      }
+      if (!nearest || nearest.kind !== 'event') continue;
+      if (dm.index - nearest.textIndex > 300) continue;
+
+      events.push({
+        pos: dm.index,
+        entry: {
+          reviewId: null,
+          reviewer: dm[2].replace(/\[bot\]$/, ''),
+          state: 'DISMISSED',
+          commitSha: null
+        }
+      });
+    }
+
+    events.sort((a, b) => a.pos - b.pos);
+    return events.map((e) => e.entry);
+  }
+
+  function summarizeVerdicts(reviews, headSha) {
+    // Asymmetry (Duet review on PR #3): "missed, not invented" holds
+    // per block, but not for the summary — because changes-requested
+    // dominates, a CHANGES_REQUESTED block missed by extractReviews
+    // (e.g. one hidden in a collapsed timeline middle, absent from
+    // the fetched HTML) leaves an APPROVED summary standing. Detecting
+    // the collapsed-timeline marker and marking the verdict partial
+    // was considered and deferred: no verified marker exists in the
+    // captured fixtures, and an unverified marker risks suppressing
+    // good badges. See the slice notes.
+    // Reduce a PR's reviews (in document order) to the standing verdict.
+    // Per reviewer (keyed case-insensitively; logins are), the latest
+    // verdict-bearing review stands; a DISMISSED entry clears that
+    // reviewer's standing verdict (a dismissal removes the review's
+    // effect); COMMENTED never affects the decision. Changes requested
+    // dominates approval, mirroring GitHub's review decision. A verdict
+    // is current when its commit is the PR's current head; the summary
+    // counts as current when at least one standing verdict of the
+    // decisive state is current (a verdict whose commit could not be
+    // extracted counts as not current). Returns null when no verdict
+    // stands, else { state, current, perReviewer }.
+    const standing = new Map();
+
+    for (const review of reviews || []) {
+      if (!review || !review.reviewer) continue;
+      const key = review.reviewer.toLowerCase();
+
+      if (review.state === 'DISMISSED') {
+        standing.delete(key);
+        continue;
+      }
+      if (review.state !== 'APPROVED' && review.state !== 'CHANGES_REQUESTED') continue;
+
+      standing.set(key, {
+        reviewer: review.reviewer,
+        state: review.state,
+        commitSha: review.commitSha || null,
+        current: !!(review.commitSha && headSha && review.commitSha === headSha)
+      });
+    }
+
+    if (!standing.size) return null;
+
+    const perReviewer = [...standing.values()];
+    const state = perReviewer.some((v) => v.state === 'CHANGES_REQUESTED')
+      ? 'CHANGES_REQUESTED'
+      : 'APPROVED';
+    const current = perReviewer.some((v) => v.state === state && v.current);
+
+    return { state, current, perReviewer };
+  }
+
+  const VERDICT_FETCHED_AT = new Map();
+  const VERDICT_IN_FLIGHT = new Set();
+
+  async function getPrVerdict(pr, headSha) {
+    // One conversation-page fetch per (PR, head), shared while in
+    // flight like the other fetchers, but with a time dimension they
+    // don't need: verdicts change when a review ARRIVES, with the head
+    // unchanged, so a completed verdict is only trusted for
+    // MIN_RUN_INTERVAL_MS (the script's existing rerun throttle) and
+    // then re-fetched. The cache key carries the head SHA, so a push
+    // also re-fetches under a new key.
+    const cacheKey = `${pr.key}#verdict#${headSha || 'nohead'}`;
+    const fetchedAt = VERDICT_FETCHED_AT.get(cacheKey) || 0;
+    const fresh = Date.now() - fetchedAt < MIN_RUN_INTERVAL_MS;
+
+    if (CACHE.has(cacheKey) && (VERDICT_IN_FLIGHT.has(cacheKey) || fresh)) {
+      log('getPrVerdict cache hit', cacheKey);
+      return CACHE.get(cacheKey);
+    }
+    CACHE.delete(cacheKey);
+    VERDICT_IN_FLIGHT.add(cacheKey);
+
+    const promise = (async () => {
+      const html = await sessionFetchText(`${pr.basePath}`);
+      return summarizeVerdicts(extractReviews(html), headSha);
+    })();
+
+    CACHE.set(cacheKey, promise);
+
+    try {
+      const result = await promise;
+      VERDICT_FETCHED_AT.set(cacheKey, Date.now());
+      log('getPrVerdict resolved', cacheKey, result);
+      return result;
+    } catch (err) {
+      CACHE.delete(cacheKey);
+      VERDICT_FETCHED_AT.delete(cacheKey);
+      throw err;
+    } finally {
+      VERDICT_IN_FLIGHT.delete(cacheKey);
+    }
+  }
+
 
   function buildStacks(entries) {
     // entries: [{ key, number, headSha, commitShas }]
@@ -616,6 +965,8 @@
       for (const item of items) {
         const stackInfo = stacks.get(item.pr.key);
         if (stackInfo && item.counts) {
+          item.stackInfo = stackInfo;
+          item.ownCounts = null;
           renderStatsIntoRow(item, item.counts, stackInfo, null);
         }
       }
@@ -636,6 +987,8 @@
 
           try {
             const own = await getOwnCounts(item.pr, parentEntry.headSha, info.headSha);
+            item.stackInfo = stackInfo;
+            item.ownCounts = own;
             renderStatsIntoRow(item, item.counts, stackInfo, own);
           } catch (err) {
             log('renderStackInfo: own counts failed', item.pr.key, err);
@@ -645,6 +998,38 @@
       );
     } catch (err) {
       log('renderStackInfo failed', err);
+    }
+  }
+
+  async function renderVerdictInfo(items) {
+    // Third pass over the list rows: fetch each PR's standing verdict
+    // (one cached conversation-page fetch per PR, keyed by head) and
+    // re-render the rows that have one. Runs after the stack pass so
+    // the re-render reuses the stored stack and own-count data
+    // instead of dropping those decorations.
+    try {
+      await runWithConcurrency(
+        items,
+        async (item) => {
+          if (!item.counts) return;
+
+          try {
+            const info = await getPrCommitInfo(item.pr);
+            if (!info || !info.headSha) return;
+
+            const verdict = await getPrVerdict(item.pr, info.headSha);
+            if (!verdict) return;
+
+            item.verdict = verdict;
+            renderStatsIntoRow(item, item.counts, item.stackInfo, item.ownCounts, verdict);
+          } catch (err) {
+            log('renderVerdictInfo: verdict fetch failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
+    } catch (err) {
+      log('renderVerdictInfo failed', err);
     }
   }
 
@@ -888,7 +1273,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, verdictInfo = item.verdict) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -917,6 +1302,23 @@
       html += `
       <span>•</span>
       <span class="ghprcount-stack-badge" title="${title}">${badge}</span>
+      `;
+    }
+
+
+    if (verdictInfo) {
+      const approved = verdictInfo.state === 'APPROVED';
+      const label = approved
+        ? (verdictInfo.current ? '✓ approved' : '✓ approved · stale head')
+        : (verdictInfo.current ? '✗ changes requested' : '✗ changes requested · stale head');
+      const cls = approved ? 'ghprcount-verdict-approved' : 'ghprcount-verdict-changes';
+      const detail = verdictInfo.perReviewer.map((v) =>
+        `${v.reviewer}: ${v.state === 'APPROVED' ? 'approved' : 'requested changes'} at ${v.commitSha ? v.commitSha.slice(0, 7) : 'unknown commit'} (${v.current ? 'current head' : 'stale head'})`
+      ).join('; ');
+
+      html += `
+      <span>•</span>
+      <span class="ghprcount-verdict-badge ${cls}" title="Standing review verdict — ${detail}">${label}</span>
       `;
     }
 
@@ -970,6 +1372,8 @@
     );
 
     await renderStackInfo(items);
+
+    await renderVerdictInfo(items);
 
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }
