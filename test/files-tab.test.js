@@ -130,3 +130,53 @@ describe('waitForFilesTab', () => {
     expect(spyQuerySelectorAll.mock.calls.length).toBe(callsWhenLeft);
   });
 });
+
+describe('refreshFilesTab', () => {
+  const pr = parsePrFromPath('/octo/repo/pull/12');
+  const fakeCounts = { changedFiles: 3, changedLines: 40 };
+  let mockUpdateFilesTab;
+  let refreshFilesTab;
+
+  function arrangeFakeTabWithMarker(href, hasMarker) {
+    const fakeTab = arrangeFakeTab(href);
+    fakeTab.hasAttribute = (name) => name === 'data-ghprcount' && hasMarker;
+    return fakeTab;
+  }
+
+  beforeEach(() => {
+    globalThis.location = { origin: 'https://github.com' };
+    mockUpdateFilesTab = vi.fn();
+    // refreshFilesTab calls updateFilesTab, which builds DOM nodes; the
+    // extracted function resolves it from the global scope.
+    globalThis.updateFilesTab = mockUpdateFilesTab;
+    ({ refreshFilesTab } = loadFunctions(['findFilesTab', 'refreshFilesTab']));
+  });
+
+  afterEach(() => {
+    delete globalThis.document;
+    delete globalThis.location;
+    delete globalThis.updateFilesTab;
+  });
+
+  it('writes the counts into a fresh tab that lacks them', () => {
+    const fakeTab = arrangeFakeTabWithMarker('/octo/repo/pull/12/files', false);
+    globalThis.document = arrangeFakeDocument([fakeTab]);
+
+    expect(refreshFilesTab(pr, fakeCounts)).toBe(true);
+    expect(mockUpdateFilesTab).toHaveBeenCalledWith(fakeTab, fakeCounts);
+  });
+
+  it('leaves a tab that already carries the counts alone', () => {
+    globalThis.document = arrangeFakeDocument([arrangeFakeTabWithMarker('/octo/repo/pull/12/files', true)]);
+
+    expect(refreshFilesTab(pr, fakeCounts)).toBe(false);
+    expect(mockUpdateFilesTab).not.toHaveBeenCalled();
+  });
+
+  it("does nothing while only another PR's tab is on the page", () => {
+    globalThis.document = arrangeFakeDocument([arrangeFakeTabWithMarker('/octo/repo/pull/11/files', false)]);
+
+    expect(refreshFilesTab(pr, fakeCounts)).toBe(false);
+    expect(mockUpdateFilesTab).not.toHaveBeenCalled();
+  });
+});

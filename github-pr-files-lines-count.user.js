@@ -18,6 +18,7 @@
   const LOG_PREFIX = '[GhPrCount]';
   const DEBUG = false;
   const CACHE = new Map();
+  const RESOLVED_COUNTS = new Map();
   const MAX_CONCURRENT = 4;
   const MIN_RUN_INTERVAL_MS = 60_000;
   const NAVIGATION_RENDER_DELAY_MS = 900;
@@ -285,6 +286,7 @@
 
     try {
       const result = await promise;
+      RESOLVED_COUNTS.set(pr.key, result);
       log('getPrCounts resolved', pr.key, result);
       return result;
     } catch (err) {
@@ -785,6 +787,23 @@
     tab.setAttribute('aria-label', srLabel);
   }
 
+  function refreshFilesTab(pr, counts) {
+    // GitHub can swap in a fresh Files tab after the counts were written,
+    // for example when Turbo replaces a page that was still on screen.
+    // Write the counts again into a tab that does not carry them yet.
+    const tab = findFilesTab(pr);
+    if (!tab || tab.hasAttribute('data-ghprcount')) return false;
+    updateFilesTab(tab, counts);
+    return true;
+  }
+
+  function reapplyFilesTabCounts() {
+    if (!isIndividualPrPage()) return;
+    const pr = parsePrFromPath(location.pathname);
+    const counts = pr && RESOLVED_COUNTS.get(pr.key);
+    if (counts) refreshFilesTab(pr, counts);
+  }
+
   async function renderIndividualPrPage() {
     const pr = parsePrFromPath(location.pathname);
     if (!pr) {
@@ -1112,8 +1131,18 @@
     handlePotentialNavigation('popstate');
   });
 
+  let reapplyQueued = false;
+
   const observer = new MutationObserver(() => {
     handlePotentialNavigation('mutation');
+
+    if (!reapplyQueued) {
+      reapplyQueued = true;
+      setTimeout(() => {
+        reapplyQueued = false;
+        reapplyFilesTabCounts();
+      }, 100);
+    }
   });
 
   observer.observe(document.documentElement, {
