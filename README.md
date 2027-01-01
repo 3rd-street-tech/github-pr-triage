@@ -11,6 +11,7 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   - `/pulls/inbox`
   - `/pulls/reviews`
   - other `/pulls/*` views
+  - a repository's own pull request list, `/<owner>/<repo>/pulls`
 - Detects stacked pull requests on list views by comparing commit ancestry
   (a PR is stacked on another when the other's head commit appears in its
   commit list) and badges each stacked row with its position in the stack
@@ -60,8 +61,19 @@ When GitHub provides a metadata section for the row, the script inserts the stat
 
 ## Supported pages
 
+The script renders on:
+
 - `https://github.com/*/*/pull/*`
-- `https://github.com/pulls/*`
+- `https://github.com/pulls` and `https://github.com/pulls/*`
+- `https://github.com/<owner>/<repo>/pulls`, including filtered views
+  such as `?q=is%3Apr+is%3Aopen` and the older author filter path
+  `https://github.com/<owner>/<repo>/pulls/<author>`
+
+It loads on every `https://github.com/*` page and checks the page type
+itself. GitHub moves between its pages without a full page load, and a
+userscript manager only starts a script when a page fully loads, so a
+narrower match would miss a pull request page reached by clicking
+through from, for example, a repository's pull request list.
 
 ## Notes
 
