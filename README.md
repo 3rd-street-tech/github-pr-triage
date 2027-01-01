@@ -18,6 +18,16 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   and the PR it lands after, for example `⛓ 3/9 · after #166`. For stacked
   PRs it also shows the PR's own changed-line count against its stack
   parent next to the cumulative count, for example `2,337 cum · 41 own`
+- Shows how far a pull request lags its base branch with a
+  `⬇ N behind` badge on list rows: the count is the number of
+  commits in the base branch's CURRENT tip that the head lacks,
+  read from the compare view `head...<base branch>` — the branch
+  name is resolved when the compare page is fetched, so the count
+  tracks the live tip, not the base recorded for the pull request
+  (which lags it, frozen at the pull request's last activity). No
+  badge appears when the pull request is up to date. GitHub caps
+  compare listings (~250 commits), so a very stale pull request's
+  count can understate how far behind it really is
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
