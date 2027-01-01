@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.2
+// @version      0.16.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*
 // @noframes
@@ -531,7 +531,12 @@
     // two is the parent head itself. (When a parent is rebased away, its
     // new head no longer appears in this PR's commits, no stack is
     // detected, and no own count is shown.) The cache key carries both
-    // heads, so a push to either branch re-fetches under a new key.
+    // heads, so a push to either branch re-fetches under a new key —
+    // but the heads themselves come from the #commits cache entry,
+    // which is fetched once per page lifetime, so a push is picked up
+    // only on a full page load; returning to the list by in-page
+    // navigation can show the previous stack and own counts until
+    // then.
     const cacheKey = `${pr.key}#own#${parentHeadSha}...${headSha}`;
 
     if (CACHE.has(cacheKey)) {
@@ -543,8 +548,10 @@
       const range = `${parentHeadSha}...${headSha}`;
       const comparePath = `/${pr.owner}/${pr.repo}/compare/${range}`;
 
-      // The file-list fragment is the verified surface for the diff, so it
-      // is tried first; the compare page itself is the fallback for UI
+      // The compare page is fetched first: its HTML is where the
+      // file-list fragment URL normally comes from. The fragment is
+      // then the primary extraction surface (it is the verified one);
+      // the compare page HTML already in hand is the fallback for UI
       // variants that render the diff inline.
       const pageHtml = await sessionFetchText(comparePath);
       const fragmentUrl = findCompareFileListUrl(pageHtml, pr, range);
@@ -573,17 +580,43 @@
     }
   }
 
+  function itemsInMultiPrRepos(items) {
+    // A stack needs two listed PRs in one repository, so only PRs in
+    // repos with two or more listed PRs can ever produce a stack badge.
+    // Grouping is a property of the repo group, not of the individual
+    // row. Pure helper so the skip decision is unit-testable.
+    const repoSizes = new Map();
+    for (const item of items) {
+      const repoKey = `${item.pr.owner}/${item.pr.repo}`;
+      repoSizes.set(repoKey, (repoSizes.get(repoKey) || 0) + 1);
+    }
+    return items.filter(
+      (item) => repoSizes.get(`${item.pr.owner}/${item.pr.repo}`) >= 2
+    );
+  }
+
   async function renderStackInfo(items) {
-    // Second pass over the list rows: fetch each PR's commit list (one
-    // extra cached fetch per PR), derive stacks from commit ancestry, and
-    // re-render the rows that turn out to be stacked. Fork-based stacks
-    // keep base=main, so GitHub's UI shows no stack structure; ancestry is
-    // the only place the relationship exists.
+    // Second pass over the list rows: fetch the commit list of each PR
+    // that could be in a stack (one extra cached fetch per such PR),
+    // derive stacks from commit ancestry, and re-render the rows that
+    // turn out to be stacked. Fork-based stacks keep base=main, so
+    // GitHub's UI shows no stack structure; ancestry is the only place
+    // the relationship exists.
+    // The fetch is skipped for a repository with a single listed PR:
+    // its commit page could never produce a badge here. Scope of the
+    // saving, stated accurately: in this script renderStackInfo is
+    // the only caller of getPrCommitInfo, so the skip does save that
+    // PR's one commits-page fetch. If a later pass is added that
+    // needs only a PR's head SHA, it must take the head SHA from a
+    // page already in hand (for example the files page or the
+    // conversation payload) rather than calling getPrCommitInfo, or
+    // this saving disappears — the stack pass itself still needs
+    // the full commit list for ancestry, not just the head SHA.
     try {
       const infos = new Map();
 
       await runWithConcurrency(
-        items,
+        itemsInMultiPrRepos(items),
         async (item) => {
           try {
             infos.set(item.pr.key, await getPrCommitInfo(item.pr));
