@@ -3,8 +3,8 @@
 // @namespace    https://github.com/3rd-street-tech/
 // @version      0.13.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
-// @match        https://github.com/*/*/pull/*
-// @match        https://github.com/pulls/*
+// @match        https://github.com/*
+// @noframes
 // @grant        GM_addStyle
 // @homepageURL  https://github.com/3rd-street-tech/github-pr-triage
 // @supportURL   https://github.com/3rd-street-tech/github-pr-triage/issues
@@ -18,6 +18,7 @@
   const LOG_PREFIX = '[GhPrCount]';
   const DEBUG = false;
   const CACHE = new Map();
+  const RESOLVED_COUNTS = new Map();
   const MAX_CONCURRENT = 4;
   const MIN_RUN_INTERVAL_MS = 60_000;
   const NAVIGATION_RENDER_DELAY_MS = 900;
@@ -145,7 +146,13 @@
   }
 
   function isPullListPage() {
-    return /^\/pulls(\/.*)?$/.test(location.pathname);
+    // The cross-repository dashboard (/pulls, /pulls/*) and a
+    // repository's own list (/owner/repo/pulls, or the older
+    // /owner/repo/pulls/<author> filter path) both list PR rows.
+    return (
+      /^\/pulls(\/.*)?$/.test(location.pathname) ||
+      /^\/[^/]+\/[^/]+\/pulls(\/[^/]+)?\/?$/.test(location.pathname)
+    );
   }
 
   function parsePrFromPath(pathname) {
@@ -492,6 +499,7 @@
 
     try {
       const result = await promise;
+      RESOLVED_COUNTS.set(pr.key, result);
       log('getPrCounts resolved', pr.key, result);
       return result;
     } catch (err) {
@@ -858,7 +866,12 @@
     }
   }
 
-  function findFilesTab() {
+  function findFilesTab(pr) {
+    // After a client-side navigation the page being left can still be on
+    // screen, so only accept a tab that links into the current PR. GitHub
+    // owner and repo names are case-insensitive, and the URL may not use
+    // the canonical case the tab links do.
+    const prefix = `${pr.basePath}/`.toLowerCase();
     const selectors = [
       '#prs-files-anchor-tab',
       'a[href$="/changes"]',
@@ -872,12 +885,37 @@
     ];
 
     for (const selector of selectors) {
-      const el = document.querySelector(selector);
-      log('findFilesTab selector', selector, !!el);
-      if (el) return el;
+      for (const el of document.querySelectorAll(selector)) {
+        const href = el.closest('a[href]')?.getAttribute('href');
+        if (!href) continue;
+
+        let pathname;
+        try {
+          pathname = new URL(href, location.origin).pathname;
+        } catch {
+          continue;
+        }
+
+        if (pathname.toLowerCase().startsWith(prefix)) return el;
+      }
     }
 
     return null;
+  }
+
+  async function waitForFilesTab(pr, isStillCurrent, timeoutMs = 10_000, intervalMs = 250) {
+    // GitHub's Turbo navigation changes the URL when the visit starts,
+    // before the new page renders, so the tab can appear only later.
+    // Stop early once the user has moved on to another page.
+    const deadline = Date.now() + timeoutMs;
+
+    for (;;) {
+      if (!isStillCurrent()) return null;
+      const tab = findFilesTab(pr);
+      if (tab) return tab;
+      if (Date.now() >= deadline) return null;
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
   }
 
   function updateFilesTab(tab, counts) {
@@ -965,6 +1003,23 @@
     tab.setAttribute('aria-label', srLabel);
   }
 
+  function refreshFilesTab(pr, counts) {
+    // GitHub can swap in a fresh Files tab after the counts were written,
+    // for example when Turbo replaces a page that was still on screen.
+    // Write the counts again into a tab that does not carry them yet.
+    const tab = findFilesTab(pr);
+    if (!tab || tab.hasAttribute('data-ghprcount')) return false;
+    updateFilesTab(tab, counts);
+    return true;
+  }
+
+  function reapplyFilesTabCounts() {
+    if (!isIndividualPrPage()) return;
+    const pr = parsePrFromPath(location.pathname);
+    const counts = pr && RESOLVED_COUNTS.get(pr.key);
+    if (counts) refreshFilesTab(pr, counts);
+  }
+
   async function renderIndividualPrPage() {
     const pr = parsePrFromPath(location.pathname);
     if (!pr) {
@@ -977,7 +1032,13 @@
 
     try {
       const counts = await getPrCounts(pr);
-      const tab = findFilesTab();
+      const isStillCurrent = () => parsePrFromPath(location.pathname)?.key === pr.key;
+      const tab = await waitForFilesTab(pr, isStillCurrent);
+
+      if (!isStillCurrent()) {
+        log('renderIndividualPrPage: navigated away before render', pr.key);
+        return;
+      }
 
       if (!tab) {
         warn('renderIndividualPrPage: files tab not found');
@@ -1375,8 +1436,18 @@
     handlePotentialNavigation('popstate');
   });
 
+  let reapplyQueued = false;
+
   const observer = new MutationObserver(() => {
     handlePotentialNavigation('mutation');
+
+    if (!reapplyQueued) {
+      reapplyQueued = true;
+      setTimeout(() => {
+        reapplyQueued = false;
+        reapplyFilesTabCounts();
+      }, 100);
+    }
   });
 
   observer.observe(document.documentElement, {
