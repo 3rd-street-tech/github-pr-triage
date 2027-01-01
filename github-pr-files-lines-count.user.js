@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.2
+// @version      0.8.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*
 // @noframes
@@ -60,6 +60,11 @@
     }
 
     .ghprcount-stack-badge {
+      white-space: nowrap;
+    }
+
+    .ghprcount-behind-badge {
+      color: var(--fgColor-attention, #9a6700);
       white-space: nowrap;
     }
 
@@ -342,6 +347,51 @@
     return commitShas.length ? commitShas[commitShas.length - 1] : null;
   }
 
+  function extractBaseSha(html) {
+    // The commits page payload carries an explicit baseSha: the
+    // commit the PR's base branch pointed at when the page was
+    // rendered. Returns the SHA, or null when the payload carries
+    // none — a missing base means no behind count can be computed,
+    // and no badge is the safe direction.
+    if (!html) return null;
+    const m = html.match(/\\?"baseSha\\?"\s*:\s*\\?"([0-9a-f]{40})/);
+    return m ? m[1] : null;
+  }
+
+  function extractBaseBranch(html) {
+    // The commits page payload carries an explicit baseBranch next
+    // to baseSha: the NAME of the PR's base branch. The name is the
+    // durable half of the pair — baseSha is a recorded snapshot
+    // that lags the branch's live tip (see getBehindCount), while
+    // the name lets a compare view resolve the tip at fetch time.
+    // Returns the name, or null when the payload carries none —
+    // no name, no behind count.
+    if (!html) return null;
+    const m = html.match(/\\?"baseBranch\\?"\s*:\s*\\?"([^"]+)"/);
+    return m ? m[1] : null;
+  }
+
+  function extractCompareCommitCount(html) {
+    // The number of commits in a compare view, counted as the
+    // DISTINCT SHAs linked from the compare page. Pattern
+    // discipline: the pattern matches repo commit links
+    // (/commit/<sha>) and NOT PR commit links
+    // (/pull/<n>/commits/<sha>) — the latter contain "/commits/"
+    // (plural, with the PR number in between), so they never match
+    // /\/commit\/([0-9a-f]{40})/. Verified against the captured
+    // react compare fixture (range 294fa2c...3510ee0): the REST
+    // API's ahead_by for that range is 2. A compare with no
+    // commits yields 0.
+    if (!html) return 0;
+    const seen = new Set();
+    let m;
+    const re = /\/commit\/([0-9a-f]{40})/g;
+    while ((m = re.exec(html)) !== null) {
+      seen.add(m[1]);
+    }
+    return seen.size;
+  }
+
   function truncateAtHead(commitShas, headSha) {
     // Anything extracted past the head commit is not part of this PR's
     // history (the list is oldest-first): stray SHA references elsewhere on
@@ -365,7 +415,12 @@
       const headSha = extractHeadSha(html, extracted);
       const commitShas = truncateAtHead(extracted, headSha);
 
-      return { commitShas, headSha };
+      return {
+        commitShas,
+        headSha,
+        baseSha: extractBaseSha(html),
+        baseBranch: extractBaseBranch(html)
+      };
     })();
 
     CACHE.set(cacheKey, promise);
@@ -377,6 +432,76 @@
     } catch (err) {
       CACHE.delete(cacheKey);
       throw err;
+    }
+  }
+
+  const BEHIND_FETCHED_AT = new Map();
+  const BEHIND_IN_FLIGHT = new Set();
+
+  async function getBehindCount(pr, headSha, baseBranch) {
+    // How far a PR lags its base branch RIGHT NOW: the commits in
+    // the base branch's CURRENT tip that the head lacks, which is
+    // the commit list of the compare view head...<baseBranch> (the
+    // reverse direction of the PR's own diff). The branch NAME —
+    // not a SHA — goes in the range, so GitHub resolves the tip
+    // when the compare page is rendered and the count is live.
+    //
+    // This replaces the recorded-baseSha measurement. The payload's
+    // baseSha is a snapshot that lags the live tip (verified on
+    // PR #8: payload baseSha == REST base.sha, both behind the live
+    // main tip), so a count taken against it froze at the PR's last
+    // activity and understated staleness for untouched PRs — PR #8
+    // itself read 0 behind against its recorded base while live
+    // main had moved 1 commit past its head. Bryant's decision
+    // (2026-12-29): measure against live main.
+    //
+    // Freshness model: the count is a function of (head, live base
+    // tip), and the tip moves under a FIXED cache key, so SHA-keying
+    // alone cannot expire it. Mirror the page-run throttle: shared
+    // while in flight, trusted for MIN_RUN_INTERVAL_MS, then
+    // re-fetched. The tip is resolved inside the compare page at
+    // fetch time, so no separate tip-resolution fetch exists — one
+    // compare fetch per PR per freshness window is the whole cost.
+    // If the head or the branch name is missing, return null
+    // without fetching — no count can be grounded. GitHub caps
+    // compare listings (~250 commits), so a very stale PR's count
+    // can understate — the badge then understates rather than
+    // invents.
+    if (!headSha || !baseBranch) return null;
+
+    const cacheKey = `${pr.key}#behind#${headSha}...${baseBranch}`;
+    const fetchedAt = BEHIND_FETCHED_AT.get(cacheKey) || 0;
+    const fresh = Date.now() - fetchedAt < MIN_RUN_INTERVAL_MS;
+
+    if (CACHE.has(cacheKey) && (BEHIND_IN_FLIGHT.has(cacheKey) || fresh)) {
+      log('getBehindCount cache hit', cacheKey);
+      return CACHE.get(cacheKey);
+    }
+    CACHE.delete(cacheKey);
+    BEHIND_IN_FLIGHT.add(cacheKey);
+
+    const promise = (async () => {
+      // The compare PAGE (not the file-list fragment): the commit
+      // list is in the page's initial HTML.
+      const html = await sessionFetchText(
+        `/${pr.owner}/${pr.repo}/compare/${headSha}...${baseBranch}`
+      );
+      return extractCompareCommitCount(html);
+    })();
+
+    CACHE.set(cacheKey, promise);
+
+    try {
+      const result = await promise;
+      BEHIND_FETCHED_AT.set(cacheKey, Date.now());
+      log('getBehindCount resolved', cacheKey, result);
+      return result;
+    } catch (err) {
+      CACHE.delete(cacheKey);
+      BEHIND_FETCHED_AT.delete(cacheKey);
+      throw err;
+    } finally {
+      BEHIND_IN_FLIGHT.delete(cacheKey);
     }
   }
 
@@ -624,6 +749,7 @@
       for (const item of items) {
         const stackInfo = stacks.get(item.pr.key);
         if (stackInfo && item.counts) {
+          item.stackInfo = stackInfo;
           renderStatsIntoRow(item, item.counts, stackInfo, null);
         }
       }
@@ -644,6 +770,7 @@
 
           try {
             const own = await getOwnCounts(item.pr, parentEntry.headSha, info.headSha);
+            item.ownCounts = own;
             renderStatsIntoRow(item, item.counts, stackInfo, own);
           } catch (err) {
             log('renderStackInfo: own counts failed', item.pr.key, err);
@@ -653,6 +780,39 @@
       );
     } catch (err) {
       log('renderStackInfo failed', err);
+    }
+  }
+
+  async function renderBehindInfo(items) {
+    // Third pass over the list rows: show how far each PR lags the
+    // CURRENT tip of its base branch. Per item, the commit info is
+    // already cached by the stack pass, so this pass adds at most
+    // one compare-page fetch per PR per freshness window (see
+    // getBehindCount). A PR whose head SHA or base branch name is
+    // missing, or whose behind count is zero, gets no badge.
+    try {
+      await runWithConcurrency(
+        items,
+        async (item) => {
+          if (!item.counts) return;
+
+          try {
+            const info = await getPrCommitInfo(item.pr);
+            if (!info || !info.headSha || !info.baseBranch) return;
+
+            const n = await getBehindCount(item.pr, info.headSha, info.baseBranch);
+            if (!(n > 0)) return;
+
+            item.behindCount = n;
+            renderStatsIntoRow(item, item.counts, item.stackInfo, item.ownCounts);
+          } catch (err) {
+            log('renderBehindInfo: behind count failed', item.pr.key, err);
+          }
+        },
+        MAX_CONCURRENT
+      );
+    } catch (err) {
+      log('renderBehindInfo failed', err);
     }
   }
 
@@ -949,7 +1109,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, behindCount = item.behindCount) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -978,6 +1138,15 @@
       html += `
       <span>•</span>
       <span class="ghprcount-stack-badge" title="${title}">${badge}</span>
+      `;
+    }
+
+    if (behindCount > 0) {
+      const behindTitle = `${behindCount} commit${behindCount === 1 ? '' : 's'} behind the base branch's current tip — measured live against the base branch, not this PR's recorded base; a merge-up is owed`;
+
+      html += `
+      <span>•</span>
+      <span class="ghprcount-behind-badge" title="${behindTitle}">⬇ ${behindCount} behind</span>
       `;
     }
 
@@ -1031,6 +1200,8 @@
     );
 
     await renderStackInfo(items);
+
+    await renderBehindInfo(items);
 
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }
