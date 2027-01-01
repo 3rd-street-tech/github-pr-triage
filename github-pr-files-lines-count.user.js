@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.2
+// @version      0.13.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*
 // @noframes
@@ -63,6 +63,11 @@
       white-space: nowrap;
     }
 
+    .ghprcount-hot-badge {
+      color: var(--fgColor-attention, #9a6700);
+      white-space: nowrap;
+    }
+
     .ghprcount-row-metadata {
       display: flex;
       align-items: center;
@@ -121,6 +126,19 @@
 
   function formatNumber(n) {
     return new Intl.NumberFormat().format(n ?? 0);
+  }
+
+  function escapeHtml(value) {
+    // Paths are repository-controlled data interpolated into
+    // innerHTML (see renderStatsIntoRow): escaping &, <, > and "
+    // keeps a crafted path from breaking out of the badge text or
+    // its title attribute. PR numbers need no escaping — they are
+    // parser-produced digits, not repository-controlled strings.
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   function isIndividualPrPage() {
@@ -267,6 +285,194 @@
     return result;
   }
 
+  function extractFilePaths(html) {
+    // The full set of files a PR touches, from its /files page HTML.
+    // The rendered diff entries expose only some paths (the rest are
+    // virtualized): data-path / data-file-path attributes cover the
+    // rendered entries, and the file tree's data-hydro-click-payload
+    // attributes carry &quot;path&quot;:&quot;...&quot; for every
+    // file — on the captured react/react#33993 fixture the union is
+    // exactly the API's changed_files count (23), while the rendered
+    // entries alone expose only 10. Returns the de-duplicated union,
+    // sorted lexicographically, with empty values and template
+    // entries (containing '{{' or '}}', e.g. data-path="{{ path }}")
+    // dropped. A page whose tree payload failed to load yields a
+    // partial set — sharing computed from it is understated, never
+    // invented.
+    if (!html) return [];
+
+    const paths = new Set();
+    const add = (raw) => {
+      if (raw == null) return;
+      // Decode the standard entities for captures from ALL sources,
+      // so a path with & or ' in its name is captured whole and the
+      // same file cannot split into two strings across sources.
+      // &amp; is decoded LAST, so an encoded '&amp;lt;' stays the
+      // literal text '&lt;' rather than collapsing to '<'.
+      const path = String(raw)
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, '&');
+      if (!path) return;
+      if (path.includes('{{') || path.includes('}}')) return;
+      paths.add(path);
+    };
+
+    let m;
+    const dataPathRe = /data-path="([^"]*)"/g;
+    while ((m = dataPathRe.exec(html)) !== null) add(m[1]);
+
+    const dataFilePathRe = /data-file-path="([^"]*)"/g;
+    while ((m = dataFilePathRe.exec(html)) !== null) add(m[1]);
+
+    // Hydro paths are extracted ONLY from data-hydro-click-payload
+    // attribute values: this scopes the source to file-tree payloads
+    // (a hydro-shaped occurrence elsewhere on the page is not a file
+    // path), and matching within the attribute value lets the
+    // capture span entity-encoded characters in the path.
+    const hydroAttrRe = /data-hydro-click-payload="([^"]*)"/g;
+    while ((m = hydroAttrRe.exec(html)) !== null) {
+      const payload = m[1];
+      const hydroRe = /&quot;path&quot;:&quot;(.*?)&quot;/g;
+      let hm;
+      while ((hm = hydroRe.exec(payload)) !== null) add(hm[1]);
+    }
+
+    return [...paths].sort();
+  }
+
+  // Lockfiles and dependency manifests' generated companions: shared
+  // touches on these are coordination noise, not contention, so they
+  // never make a file hot. Matched by basename, anywhere in the tree.
+  const HOT_FILE_IGNORE_BASENAMES = [
+    'package-lock.json',
+    'yarn.lock',
+    'pnpm-lock.yaml',
+    'Cargo.lock',
+    'Gemfile.lock',
+    'composer.lock',
+    'poetry.lock',
+    'Pipfile.lock',
+    'go.sum'
+  ];
+
+  function computeHotFiles(entries) {
+    // entries: [{ key, number, filePaths }], where key is
+    // "owner/repo#number". A path is hot for a PR when at least one
+    // OTHER listed PR touches it (ignored basenames never count).
+    // Same-stack PRs are excluded from each other's others (see
+    // peersOf below). Returns a Map of key -> { path, others, total, shared } for
+    // only the PRs that have a hot path: path/others/total describe
+    // the PR's hottest path (most other PRs; tiebreak by most total
+    // PRs touching it, then lexicographically smallest path, so the
+    // choice is deterministic), and shared lists every hot path of
+    // that PR as { path, others }, sorted by others-count descending
+    // then path. others are the other PR numbers, ascending.
+    //
+    // Hot files only make sense within a single repository: the
+    // /pulls list page spans repositories, so sharing is computed
+    // only within the group of entries whose key shares the same
+    // repo portion (everything before the last '#'). PR identity is
+    // the full key — two PRs in different repos that happen to share
+    // a number are different PRs — and numbers are used only for
+    // display within the same repo.
+    const ignored = new Set(HOT_FILE_IGNORE_BASENAMES);
+    const basenameOf = (path) => String(path).split('/').pop();
+    const repoOf = (key) => {
+      const k = String(key == null ? '' : key);
+      const idx = k.lastIndexOf('#');
+      return idx >= 0 ? k.slice(0, idx) : k;
+    };
+
+    const byAscending = (a, b) => {
+      const na = Number(a);
+      const nb = Number(b);
+      if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+      return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+    };
+
+    // Stack exclusion (Duet 5090473969, accepted): PRs in one stack
+    // always share files — a stacked PR literally contains its
+    // ancestors' changes — so a same-stack PR is never contention.
+    // Entries may carry stackId (same non-null value = same stack,
+    // assigned by renderHotFileInfo from the stack pass's parentKey
+    // chain) and/or stackPeers (explicit same-stack keys); either
+    // form excludes those keys from a PR's others.
+    const peersOf = (entry) => {
+      const peers = new Set(Array.isArray(entry.stackPeers) ? entry.stackPeers : []);
+      if (entry.stackId != null) {
+        for (const other of entries || []) {
+          if (other && other.key !== entry.key && other.stackId != null && other.stackId === entry.stackId) {
+            peers.add(other.key);
+          }
+        }
+      }
+      return peers;
+    };
+
+    // Group entries by repo portion of the key; sharing never
+    // crosses a repo boundary.
+    const groups = new Map();
+    for (const entry of entries || []) {
+      if (!entry || !Array.isArray(entry.filePaths)) continue;
+      const repo = repoOf(entry.key);
+      if (!groups.has(repo)) groups.set(repo, []);
+      groups.get(repo).push(entry);
+    }
+
+    const result = new Map();
+    for (const group of groups.values()) {
+      // Within one repo, index paths by the PR keys touching them.
+      const keysByPath = new Map();
+      const numberByKey = new Map();
+      for (const entry of group) {
+        numberByKey.set(entry.key, entry.number);
+        for (const path of new Set(entry.filePaths)) {
+          if (!path || ignored.has(basenameOf(path))) continue;
+          if (!keysByPath.has(path)) keysByPath.set(path, new Set());
+          keysByPath.get(path).add(entry.key);
+        }
+      }
+
+      for (const entry of group) {
+        const shared = [];
+        for (const path of new Set(entry.filePaths)) {
+          if (!path || ignored.has(basenameOf(path))) continue;
+          const keys = keysByPath.get(path);
+          if (!keys) continue;
+          const peers = peersOf(entry);
+          const others = [...keys]
+            .filter((k) => k !== entry.key && !peers.has(k))
+            .map((k) => numberByKey.get(k))
+            .sort(byAscending);
+          if (!others.length) continue;
+          shared.push({ path, others, total: keys.size });
+        }
+        if (!shared.length) continue;
+
+        shared.sort((a, b) =>
+          (b.others.length - a.others.length) ||
+          (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+        const hottest = [...shared].sort((a, b) =>
+          (b.others.length - a.others.length) ||
+          (b.total - a.total) ||
+          (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))[0];
+
+        result.set(entry.key, {
+          path: hottest.path,
+          others: hottest.others,
+          total: hottest.total,
+          shared: shared.map((s) => ({ path: s.path, others: s.others }))
+        });
+      }
+    }
+
+    return result;
+  }
+
   async function getPrCounts(pr) {
     if (CACHE.has(pr.key)) {
       log('getPrCounts cache hit', pr.key);
@@ -284,7 +490,8 @@
 
       return {
         ...counts,
-        changedLines: (counts.additions ?? 0) + (counts.deletions ?? 0)
+        changedLines: (counts.additions ?? 0) + (counts.deletions ?? 0),
+        filePaths: extractFilePaths(html)
       };
     })();
 
@@ -623,7 +830,9 @@
       // the rest of the stack decoration.
       for (const item of items) {
         const stackInfo = stacks.get(item.pr.key);
+        if (stackInfo) item.stackInfo = stackInfo;
         if (stackInfo && item.counts) {
+          item.ownCounts = null;
           renderStatsIntoRow(item, item.counts, stackInfo, null);
         }
       }
@@ -644,6 +853,7 @@
 
           try {
             const own = await getOwnCounts(item.pr, parentEntry.headSha, info.headSha);
+            item.ownCounts = own;
             renderStatsIntoRow(item, item.counts, stackInfo, own);
           } catch (err) {
             log('renderStackInfo: own counts failed', item.pr.key, err);
@@ -949,7 +1159,7 @@
     return ensureInlineRowStatsContainer(item);
   }
 
-  function renderStatsIntoRow(item, counts, stackInfo, ownCounts) {
+  function renderStatsIntoRow(item, counts, stackInfo, ownCounts, hotFile = item.hotFile) {
     const stats = ensureRowStatsContainer(item);
 
     let html = `
@@ -981,6 +1191,22 @@
       `;
     }
 
+    if (hotFile) {
+      const others = Array.isArray(hotFile.others) ? hotFile.others : [];
+      let badge = `🔥 ${escapeHtml(hotFile.path)} · also #${others.slice(0, 3).join(', #')}`;
+      if (others.length > 3) badge += ` +${others.length - 3} more`;
+      const shared = Array.isArray(hotFile.shared) && hotFile.shared.length
+        ? hotFile.shared
+        : [{ path: hotFile.path, others }];
+      const title = 'Also touched by other open PRs on this page — ' +
+        shared.map((s) => `${escapeHtml(s.path)}: #${(s.others || []).join(', #')}`).join('; ');
+
+      html += `
+      <span>•</span>
+      <span class="ghprcount-hot-badge" title="${title}">${badge}</span>
+      `;
+    }
+
     stats.innerHTML = html;
 
     item.row.setAttribute('data-ghprcount-row', 'true');
@@ -997,6 +1223,73 @@
     });
 
     await Promise.all(workers);
+  }
+
+  function renderHotFileInfo(items) {
+    // Last decoration pass over the list rows: flag files that other
+    // open PRs on this page also touch. No fetches — the file paths
+    // rode along in each PR's counts result (counts.filePaths,
+    // extracted from the /files page the counts pass already
+    // fetched). The foundation has no whose-move/verdict/rush passes,
+    // so this runs directly after the stack pass in
+    // renderPullListPage; its re-render carries the earlier
+    // decorations because the stack pass stored item.stackInfo /
+    // item.ownCounts and the hot-file badge itself rides
+    // renderStatsIntoRow's trailing item default.
+    try {
+      // Chain membership from the stack pass: stackInfo.parentKey
+      // links each stacked PR to its parent, so union the linked
+      // items and label each component with its union-find root key
+      // as the stackId computeHotFiles uses for the same-stack
+      // exclusion (only equality of the label matters, not its value).
+      const byKey = new Map(items.map((item) => [item.pr.key, item]));
+      const rootOf = new Map();
+      const find = (k) => {
+        let r = k;
+        while (rootOf.get(r) !== r) r = rootOf.get(r);
+        return r;
+      };
+      for (const item of items) {
+        if (item.stackInfo) rootOf.set(item.pr.key, item.pr.key);
+      }
+      for (const item of items) {
+        const parentKey = item.stackInfo && item.stackInfo.parentKey;
+        if (parentKey && byKey.has(parentKey) && rootOf.has(parentKey)) {
+          rootOf.set(find(parentKey), find(item.pr.key));
+        }
+      }
+      const stackIdByKey = new Map();
+      for (const item of items) {
+        if (rootOf.has(item.pr.key)) stackIdByKey.set(item.pr.key, find(item.pr.key));
+      }
+
+      const entries = items
+        .filter((item) => item.counts && item.counts.filePaths)
+        .map((item) => ({
+          key: item.pr.key,
+          number: item.pr.number,
+          filePaths: item.counts.filePaths,
+          stackId: stackIdByKey.has(item.pr.key) ? stackIdByKey.get(item.pr.key) : null
+        }));
+
+      const hotFiles = computeHotFiles(entries);
+
+      for (const item of items) {
+        // Per-row isolation, like every other pass: one row's render
+        // failure must not suppress later rows' badges.
+        try {
+          const hotFile = hotFiles.get(item.pr.key);
+          if (!hotFile) continue;
+
+          item.hotFile = hotFile;
+          renderStatsIntoRow(item, item.counts, item.stackInfo, item.ownCounts);
+        } catch (err) {
+          log('renderHotFileInfo: row render failed', item.pr && item.pr.key, err);
+        }
+      }
+    } catch (err) {
+      log('renderHotFileInfo failed', err);
+    }
   }
 
   async function renderPullListPage() {
@@ -1031,6 +1324,12 @@
     );
 
     await renderStackInfo(items);
+
+    // The hot-file pass runs last: it must run after every row's
+    // counts are known and after the stack pass has stored each
+    // item's stackInfo (the same-stack exclusion needs the chain
+    // membership), and its re-render carries all earlier decorations.
+    renderHotFileInfo(items);
 
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }

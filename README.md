@@ -18,6 +18,18 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   and the PR it lands after, for example `⛓ 3/9 · after #166`. For stacked
   PRs it also shows the PR's own changed-line count against its stack
   parent next to the cumulative count, for example `2,337 cum · 41 own`
+- Warns about **hot files** on list rows: when a file a pull request
+  touches is also touched by another open pull request listed on the
+  same page, the row gets a badge naming the hottest shared file and
+  up to three of the other pull requests, for example
+  `🔥 docs/backlog.md · also #175, #194`; the tooltip lists every
+  shared file with the pull requests touching it. The file paths come
+  from the pull request's files page, which the script already fetches
+  for the counts — no extra fetches. Lockfiles and other generated
+  dependency files on an ignore list (matched by basename, anywhere
+  in the tree) never count as hot. Pull requests in the same stack
+  always share files, so same-stack pull requests never make each
+  other's files hot
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
@@ -97,7 +109,8 @@ If you want to modify it locally, edit the script and reinstall or update it in 
 
 ## Testing
 
-The pure functions are covered by a vitest suite in `test/`:
+The userscript's pure functions are covered by a vitest suite in
+`test/`:
 
 ```sh
 npm ci
@@ -109,11 +122,11 @@ test hook: the suite slices the named function declarations out of
 the shipped source and exercises them directly (see
 `test/extract-functions.js`), against captured GitHub HTML in
 `test/fixtures/` whose expected values are the REST API's ground
-truth where a comparison exists. The suites run in node. If a
-function is renamed or stops being a top-level declaration,
-extraction throws and the suite fails loudly rather than silently
-testing nothing. Tests for a feature land with that feature's pull
-request, not in this foundation suite.
+truth where a comparison exists. If a function is renamed or stops
+being a top-level declaration, extraction throws and the suite
+fails loudly rather than silently testing nothing. CI runs the
+suite on every pull request and on pushes to `main`. Feature pull
+requests add their own tests alongside their code.
 
 ## Troubleshooting
 
