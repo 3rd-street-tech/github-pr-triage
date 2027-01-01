@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.1
+// @version      0.7.2
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*
 // @noframes
@@ -128,7 +128,13 @@
   }
 
   function isPullListPage() {
-    return /^\/pulls(\/.*)?$/.test(location.pathname);
+    // The cross-repository dashboard (/pulls, /pulls/*) and a
+    // repository's own list (/owner/repo/pulls, or the older
+    // /owner/repo/pulls/<author> filter path) both list PR rows.
+    return (
+      /^\/pulls(\/.*)?$/.test(location.pathname) ||
+      /^\/[^/]+\/[^/]+\/pulls(\/[^/]+)?\/?$/.test(location.pathname)
+    );
   }
 
   function parsePrFromPath(pathname) {
