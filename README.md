@@ -18,6 +18,19 @@ A userscript that adds changed file counts and changed line counts to GitHub pul
   and the PR it lands after, for example `⛓ 3/9 · after #166`. For stacked
   PRs it also shows the PR's own changed-line count against its stack
   parent next to the cumulative count, for example `2,337 cum · 41 own`
+- Shows whose move each pull request is waiting on with a badge on
+  list rows (for example `🛠 author's move`, `⏳ Duet`, `👀 Bryant`,
+  `💬 in discussion`), derived from the standing review verdict and
+  the conversation timeline: a current changes-requested verdict is
+  the author's move, a current approval is Bryant's merge decision,
+  a verdict that predates the current head is the reviewer's move
+  again, and with no verdict the side that spoke last hands the move
+  to the other side. The assigned reviewer follows the cross-review
+  convention (Echo's pull requests are Duet's move, Duet's are
+  Echo's, and Bryant's are his own local review). The badge is
+  derived and approximate — its tooltip names the condition it was
+  derived from — and a pull request whose move cannot be attributed
+  gets no badge
 - Supports GitHub single-page-app navigation, so stats keep updating as you move between views without a full reload
 - Uses your existing authenticated GitHub browser session to fetch PR file-change pages
 
