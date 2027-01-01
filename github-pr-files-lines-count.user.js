@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitHub PR Files/Lines Count
 // @namespace    https://github.com/3rd-street-tech/
-// @version      0.7.2
+// @version      0.10.0
 // @description  Add changed files/lines to GitHub PR list pages and individual PR pages using your existing GitHub browser session
 // @match        https://github.com/*
 // @noframes
@@ -61,6 +61,21 @@
 
     .ghprcount-stack-badge {
       white-space: nowrap;
+    }
+
+    #ghprcount-rush-toggle {
+      position: fixed;
+      left: 12px;
+      bottom: 12px;
+      z-index: 999999;
+      padding: 6px 10px;
+      background: var(--bgColor-default, white);
+      border: 1px solid var(--borderColor-default, #d1d9e0);
+      border-radius: 8px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--fgColor-default, #1f2328);
+      cursor: pointer;
     }
 
     .ghprcount-row-metadata {
@@ -999,14 +1014,303 @@
     await Promise.all(workers);
   }
 
+
+  function rushSortLines(item) {
+    // The number the rush sort orders by: the PR's own lines when known
+    // (stacked PRs), else its cumulative lines. Null when neither is
+    // available (the counts fetch failed); such rows sort last.
+    if (item.ownCounts && typeof item.ownCounts.changedLines === 'number') {
+      return item.ownCounts.changedLines;
+    }
+    if (item.counts && typeof item.counts.changedLines === 'number') {
+      return item.counts.changedLines;
+    }
+    return null;
+  }
+
+  function orderForRushSort(items) {
+    // Indices into items, ordered for the rush sort.
+    //
+    // Stack-aware (review 5089939321): rows that belong to one stack
+    // chain (item.stackInfo, set by renderStackInfo from buildStacks;
+    // parentKey links a row to its stack parent's pr.key) stay
+    // together, ordered by stack position, and the chain is placed by
+    // its smallest non-null rush line count. A waiting PR therefore
+    // cannot float above the parent it lands after, however small its
+    // own diff is. Unstacked rows and next-to-land rows (position 1,
+    // or no parent on this page) are singletons. Chains whose counts
+    // all failed sort last, like countless singletons.
+    //
+    // Within those rules: ascending lines, nulls last, original
+    // position as the tiebreak throughout (stable; equal-sized PRs
+    // keep GitHub's order). Restoring is the identity ordering: the
+    // caller re-inserts rows in their recorded original order.
+    const indexByKey = new Map();
+    items.forEach((item, index) => {
+      if (item.pr && item.pr.key) indexByKey.set(item.pr.key, index);
+    });
+    const rootOf = (index) => {
+      // Follow stackInfo.parentKey links to the chain's on-page root;
+      // a missing parent or a cycle ends the walk at the last row seen.
+      let current = index;
+      const seen = new Set([index]);
+      for (;;) {
+        const info = items[current].stackInfo;
+        const parentKey = info && info.parentKey;
+        if (!parentKey || !indexByKey.has(parentKey)) return current;
+        const parent = indexByKey.get(parentKey);
+        if (seen.has(parent)) return current;
+        seen.add(parent);
+        current = parent;
+      }
+    };
+    const groups = new Map();
+    items.forEach((item, index) => {
+      const root = rootOf(index);
+      if (!groups.has(root)) groups.set(root, []);
+      groups.get(root).push(index);
+    });
+    const decorated = [...groups.values()].map((members) => {
+      const sortedMembers = [...members].sort((a, b) => {
+        const pa = (items[a].stackInfo && items[a].stackInfo.position) || 0;
+        const pb = (items[b].stackInfo && items[b].stackInfo.position) || 0;
+        if (pa !== pb) return pa - pb;
+        return a - b;
+      });
+      const lines = members
+        .map((i) => rushSortLines(items[i]))
+        .filter((n) => n !== null);
+      return {
+        members: sortedMembers,
+        lines: lines.length ? Math.min(...lines) : null,
+        first: Math.min(...members)
+      };
+    });
+    decorated.sort((a, b) => {
+      if (a.lines === null && b.lines === null) return a.first - b.first;
+      if (a.lines === null) return 1;
+      if (b.lines === null) return -1;
+      if (a.lines !== b.lines) return a.lines - b.lines;
+      return a.first - b.first;
+    });
+    return decorated.flatMap((g) => g.members);
+  }
+
+  let rushSortOn = false;
+  let rushOriginalOrder = new Map();
+  let rushItems = [];
+
+  function recordOriginalOrder(items) {
+    // Record each parent group's row order the first time those row
+    // ELEMENTS are seen, and never overwrite an existing recording
+    // with a later order: row elements are GitHub's and can be reused
+    // across re-renders while still sitting in OUR sorted order, so
+    // re-recording would canonize the sort as the "original" and the
+    // restore would restore the sort. Rows genuinely new to a parent
+    // are appended to its recording in their current order.
+    const groups = new Map();
+    for (const item of items) {
+      const parent = item.row && item.row.parentElement;
+      if (!parent) continue;
+      if (!groups.has(parent)) groups.set(parent, []);
+      groups.get(parent).push(item.row);
+    }
+
+    for (const [parent, rows] of groups) {
+      // Prune only rows verifiably gone from this parent (their
+      // parentElement no longer points at it). A row absent from this
+      // render's items but still in the DOM under the parent — a
+      // partial render that surfaced only some rows — keeps its
+      // recorded place; restore's own guard skips dead rows anyway.
+      const recorded = (rushOriginalOrder.get(parent) || [])
+        .filter((row) => row.parentElement === parent);
+      const merged = [...recorded];
+      for (const row of rows) {
+        if (!merged.includes(row)) merged.push(row);
+      }
+      rushOriginalOrder.set(parent, merged);
+    }
+
+    // Bound the map across SPA navigations: a recorded parent that is
+    // no longer in the document at all (and not part of this render)
+    // is dropped with its rows.
+    for (const parent of rushOriginalOrder.keys()) {
+      if (!groups.has(parent) && parent.isConnected === false) {
+        rushOriginalOrder.delete(parent);
+      }
+    }
+  }
+
+  function rushParentIsFlex(parent) {
+    // style.order only takes effect when the rows' parent is a flex
+    // or grid container. That is checked per parent at apply time —
+    // from the element's own inline/computed display where available —
+    // because no fixture or code in this repo establishes that
+    // GitHub's list parent is one; see applyRushSort.
+    try {
+      if (typeof getComputedStyle === 'function') {
+        const display = getComputedStyle(parent).display;
+        return display === 'flex' || display === 'inline-flex' ||
+          display === 'grid' || display === 'inline-grid';
+      }
+    } catch (err) {
+      // Fall through to the node-moving path.
+    }
+    return parent.style && (parent.style.display === 'flex' ||
+      parent.style.display === 'grid');
+  }
+
+  function applyRushSort(items) {
+    // Reorder rows within each shared parent only (GitHub's grouped
+    // list layouts keep related rows under one parent; reordering
+    // across parents would corrupt the grouping).
+    //
+    // Finding 5089939300 (React / node moves): moving GitHub's row
+    // nodes can fight a framework re-render. Two defences, honestly
+    // scoped — neither is live-verified against GitHub's list page:
+    // (1) when the parent is a flex/grid container, do not move any
+    // node at all: set style.order on the rows (and clear it on
+    // restore). (2) Otherwise move the EXISTING nodes (never clones,
+    // so listeners and framework state attached to the elements are
+    // preserved), and rely on the render pipeline re-applying the
+    // sort after every re-render (renderPullListPage) and on
+    // recordOriginalOrder never canonizing the sorted order, so a
+    // re-render that resets or replaces rows degrades to GitHub's
+    // order rather than a corrupted one.
+    //
+    // Finding 5089939300 (footer/non-row children): the node-moving
+    // path inserts the sorted rows before the node that followed the
+    // group's last row in the CURRENT order (its anchor), instead of
+    // appending them to the end of the parent, so a group footer or
+    // other non-row sibling stays after the group's rows. On the
+    // style.order path no nodes move, but every child still needs
+    // an explicit order (see the flex branch in applyRushSort),
+    // or a non-row child defaults to order 0 and renders mid-list.
+    const groups = new Map();
+    for (const item of items) {
+      const parent = item.row && item.row.parentElement;
+      if (!parent) continue;
+      if (!groups.has(parent)) groups.set(parent, []);
+      groups.get(parent).push(item);
+    }
+
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const parent = group[0].row.parentElement;
+      const order = orderForRushSort(group);
+      if (rushParentIsFlex(parent)) {
+        // Assign order to EVERY child of the parent, not just the
+        // rows: a child left without an order defaults to 0 and
+        // would render tied with the first sorted row, so a group
+        // footer (or any non-row sibling) could land mid-list.
+        // Build the merged sequence — the sorted rows flowing
+        // through the row slots of the current child order, every
+        // non-row child keeping its slot — and order each child
+        // by its position in it.
+        const rowSet = new Set(group.map((g) => g.row));
+        const sortedRows = order.map((idx) => group[idx].row);
+        const siblings = parent.children ? [...parent.children] : [];
+        const merged = siblings.map((child) =>
+          rowSet.has(child) ? sortedRows.shift() : child);
+        for (const row of sortedRows) merged.push(row);
+        merged.forEach((child, position) => {
+          if (child.style) child.style.order = String(position);
+        });
+        continue;
+      }
+      const rowSet = new Set(group.map((g) => g.row));
+      const siblings = parent.children ? [...parent.children] : [];
+      const lastPos = Math.max(...group.map((g) => siblings.indexOf(g.row)));
+      const anchor = siblings.slice(lastPos + 1)
+        .find((node) => !rowSet.has(node)) || null;
+      for (const idx of order) {
+        const row = group[idx].row;
+        if (anchor) parent.insertBefore(row, anchor);
+        else parent.appendChild(row);
+      }
+    }
+  }
+
+  function restoreRushOrder() {
+    for (const [parent, rows] of rushOriginalOrder) {
+      // Clear any style.order the flex path set — on the recorded
+      // rows and on every other child of the parent, since the flex
+      // path orders non-row children too.
+      for (const row of rows) {
+        if (row.style) row.style.order = '';
+      }
+      if (parent.children) {
+        for (const child of parent.children) {
+          if (child.style) child.style.order = '';
+        }
+      }
+      if (rushParentIsFlex(parent)) continue;
+      const rowSet = new Set(rows);
+      const siblings = parent.children ? [...parent.children] : [];
+      const present = rows.filter((row) => row.parentElement === parent);
+      const lastPos = present.length
+        ? Math.max(...present.map((row) => siblings.indexOf(row))) : -1;
+      const anchor = siblings.slice(lastPos + 1)
+        .find((node) => !rowSet.has(node)) || null;
+      for (const row of rows) {
+        if (row.parentElement !== parent) continue;
+        if (anchor) parent.insertBefore(row, anchor);
+        else parent.appendChild(row);
+      }
+    }
+    rushOriginalOrder = new Map();
+  }
+
+  function ensureRushToggle() {
+    // The handler acts on rushItems — the most recent render's items —
+    // never on a closure over a superseded render's array, so clicking
+    // mid-render still targets the current page's rows.
+    let toggle = document.getElementById('ghprcount-rush-toggle');
+    if (!toggle) {
+      toggle = document.createElement('button');
+      toggle.id = 'ghprcount-rush-toggle';
+      toggle.type = 'button';
+      document.body.appendChild(toggle);
+      toggle.onclick = () => {
+        rushSortOn = !rushSortOn;
+        toggle.textContent = rushSortOn ? 'Rush sort: on' : 'Rush sort: off';
+        if (rushSortOn) {
+          recordOriginalOrder(rushItems);
+          applyRushSort(rushItems);
+        } else {
+          restoreRushOrder();
+        }
+      };
+    }
+
+    toggle.textContent = rushSortOn ? 'Rush sort: on' : 'Rush sort: off';
+    return toggle;
+  }
+
+  function removeRushToggle() {
+    const toggle = document.getElementById('ghprcount-rush-toggle');
+    if (toggle) toggle.remove();
+    // Restore any applied sort BEFORE discarding its recording:
+    // teardown paths (no-rows, individual-PR, unhandled page) can
+    // run while the list rows are still in the DOM, and clearing
+    // the recording first would strand their style.order values
+    // with nothing left able to restore GitHub's order.
+    restoreRushOrder();
+    rushSortOn = false;
+    rushItems = [];
+  }
+
   async function renderPullListPage() {
     const items = findPullListItems();
 
     if (!items.length) {
+      removeRushToggle();
       warn('renderPullListPage: no PR rows found');
       setBadge('no PR rows found', true);
       return;
     }
+
+    rushItems = items;
 
     let ok = 0;
     let failed = 0;
@@ -1032,6 +1336,18 @@
 
     await renderStackInfo(items);
 
+    // The rush toggle comes last: it reorders rows, so it is offered
+    // only once every decoration pass has finished (stack info in
+    // particular, since the sort is stack-aware). An active sort is
+    // re-applied after a re-render; recordOriginalOrder merges by row
+    // element, so re-applying can never overwrite the recorded GitHub
+    // order with our own sorted order.
+    ensureRushToggle();
+    if (rushSortOn) {
+      recordOriginalOrder(items);
+      applyRushSort(items);
+    }
+
     setBadge(`done: ok=${ok}, failed=${failed}`, failed > 0);
   }
 
@@ -1045,6 +1361,7 @@
     });
 
     if (isIndividualPrPage()) {
+      removeRushToggle();
       await renderIndividualPrPage();
       return;
     }
@@ -1054,6 +1371,7 @@
       return;
     }
 
+    removeRushToggle();
     setBadge('page type not handled');
   }
 
