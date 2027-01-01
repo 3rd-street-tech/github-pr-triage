@@ -367,7 +367,7 @@
     // Returns the name, or null when the payload carries none —
     // no name, no behind count.
     if (!html) return null;
-    const m = html.match(/\\?"baseBranch\\?"\s*:\s*\\?"([^"]+)"/);
+    const m = html.match(/\\?"baseBranch\\?"\s*:\s*\\?"([^"\\]+)\\?"/);
     return m ? m[1] : null;
   }
 

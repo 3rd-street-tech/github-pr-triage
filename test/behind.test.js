@@ -23,6 +23,10 @@ describe('extractBaseSha / extractBaseBranch', () => {
     expect(extractBaseBranch(commitsHtml)).toBe('main');
   });
 
+  it('reads baseBranch from an escaped payload without a trailing backslash', () => {
+    expect(extractBaseBranch('{\\"baseBranch\\":\\"main\\"}')).toBe('main');
+  });
+
   it('returns null when the payload carries neither field', () => {
     expect(extractBaseSha('<html></html>')).toBeNull();
     expect(extractBaseBranch('<html></html>')).toBeNull();
