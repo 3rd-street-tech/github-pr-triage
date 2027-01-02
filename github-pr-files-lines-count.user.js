@@ -1023,13 +1023,16 @@
       // One color system for the stack badge, keyed to the chain role
       // (Bryant, PR #1 feedback): a PR waiting on its parent reads red
       // — var(--fgColor-danger), the token the changes-requested and
-      // conflicts badges already use — and the PR that can land next
-      // reads green — var(--fgColor-success), the token the
-      // next-to-land and approved badges already use. The "after #N"
-      // text links to the parent PR (same repo by construction:
-      // stacks are built per repo). Main carries no chainRole, so the
-      // role is the parent link itself: a PR with a parent is waiting;
-      // the bottom PR, with none, is next.
+      // conflicts badges already use — and the bottom PR of the
+      // listed stack reads green — var(--fgColor-success), the token
+      // the next-to-land and approved badges already use. The
+      // "after #N" text links to the parent PR (same repo by
+      // construction: stacks are built per repo). Main carries no
+      // chainRole, so the role is the parent link itself, and both
+      // roles are scoped to the listed rows: a PR with a listed
+      // parent is waiting; the bottom listed PR, with none, is next
+      // among the listed rows — a parent outside the listed rows may
+      // still need to land first.
       const waiting = !!stackInfo.parentNumber;
       const stateCls = waiting ? ' ghprcount-stack-waiting' : ' ghprcount-stack-next';
       const parentRef = stackInfo.parentNumber
@@ -1040,7 +1043,7 @@
         : `⛓ ${stackInfo.position}/${stackInfo.length}`;
       const title = stackInfo.parentNumber
         ? `Stacked pull request: position ${stackInfo.position} of ${stackInfo.length} in its stack; lands after #${stackInfo.parentNumber}`
-        : `Bottom of a ${stackInfo.length}-pull-request stack`;
+        : `Bottom of the listed ${stackInfo.length}-pull-request stack; a parent outside the listed rows may still need to land first`;
 
       html += `
       <span>•</span>
